@@ -1,0 +1,1565 @@
+import Foundation
+import CoreBluetooth
+
+private struct AutoSchedule {
+    var mode: UInt8
+    var startHourBcd: UInt8
+    var startMinuteBcd: UInt8
+    var endHourBcd: UInt8
+    var endMinuteBcd: UInt8
+    var weekMask: UInt8
+    var intervalMinutes: UInt16
+    var dataType: UInt8
+}
+
+private struct RingState {
+    var deviceName: String = "2301BS 2883"
+    var manufacturerCompanyID: UInt16 = 0x1234
+    var manufacturerPayload: [UInt8] = [0xE2, 0xB1, 0x20, 0x01, 0x28, 0x83, 0x23, 0x01]
+    var maxPacketLength: UInt8 = 0xB4
+
+    var timeOffsetSeconds: TimeInterval = 0
+
+    var gender: UInt8 = 1
+    var age: UInt8 = 30
+    var heightCm: UInt8 = 175
+    var weightKg: UInt8 = 75
+    var stepLengthCm: UInt8 = 70
+
+    var batteryLevel: UInt8 = 80
+    var voltageMv: UInt16 = 420
+    var temperatureTenthC: UInt16 = 365
+    var currentHeartRate: UInt8 = 72
+    var currentSpo2: UInt8 = 97
+
+    var macAddress: [UInt8] = RingState.randomBytes(count: 6)
+    var deviceId: [UInt8] = RingState.randomBytes(count: 6)
+
+    var versionBCD: [UInt8] = [0x01, 0x00, 0x00, 0x00]
+    var versionDateBCD: [UInt8] = [0x23, 0x08, 0x21]
+
+    var stepCount: UInt32 = 1200
+    var stepGoal: UInt32 = 8000
+    var realtimeEnabled: Bool = false
+    var autoSchedules: [UInt8: AutoSchedule] = [:]
+    var ppgStreaming: Bool = false
+    var ppgPhase: Double = 0
+    var ppgBaseline: Int16 = 900
+    var ppgAmplitude: Int16 = 320
+    var ppgSampleRateHz: Double = 80
+
+    static func randomBytes(count: Int) -> [UInt8] {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<count).map { _ in UInt8.random(in: 0...255, using: &rng) }
+    }
+}
+
+private struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1
+        return state
+    }
+}
+
+final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
+    private let serviceUUID = CBUUID(string: "FFF0")
+    private let writeUUID = CBUUID(string: "FFF6")
+    private let notifyUUID = CBUUID(string: "FFF7")
+    private let auxServiceUUID = CBUUID(string: "190E")
+    private let auxWriteUUID = CBUUID(string: "0004")
+    private let auxNotifyUUID = CBUUID(string: "0003")
+
+    private var peripheralManager: CBPeripheralManager!
+    private var writeCharacteristic: CBMutableCharacteristic?
+    private var notifyCharacteristic: CBMutableCharacteristic?
+    private var auxWriteCharacteristic: CBMutableCharacteristic?
+    private var auxNotifyCharacteristic: CBMutableCharacteristic?
+    private var pendingNotifications: [Data] = []
+    private var lastNotification: Data?
+    private var subscribedCentrals: Set<UUID> = []
+
+    private var state = RingState()
+    private var realtimeTimer: DispatchSourceTimer?
+    private var measurementTimer: DispatchSourceTimer?
+    private var activeMeasurementType: UInt8?
+    private var ppgTimer: DispatchSourceTimer?
+    private var historyRecords: [UInt8: [[UInt8]]] = [:]
+    private var scenarioEnabled = false
+    private var scenarioTick = 0
+
+    override init() {
+        super.init()
+        peripheralManager = CBPeripheralManager(delegate: self, queue: nil, options: [
+            CBPeripheralManagerOptionShowPowerAlertKey: true
+        ])
+        seedAutoSchedules()
+        setupRealtimeTimer()
+        setupMeasurementTimer()
+        setupPpgTimer()
+        buildScenarioHistory(days: 14)
+    }
+
+    func startAdvertising() {
+        guard peripheralManager.state == .poweredOn else {
+            log("Bluetooth not powered on. State: \(peripheralManager.state.rawValue)")
+            return
+        }
+        let manufacturerData = makeManufacturerData()
+        let payload: [String: Any] = [
+            CBAdvertisementDataSolicitedServiceUUIDsKey: [serviceUUID],
+            CBAdvertisementDataLocalNameKey: state.deviceName,
+            CBAdvertisementDataManufacturerDataKey: manufacturerData
+        ]
+        peripheralManager.startAdvertising(payload)
+        log("Advertising as \(state.deviceName)")
+    }
+
+    func stopAdvertising() {
+        peripheralManager.stopAdvertising()
+        log("Advertising stopped")
+    }
+
+    func updateDeviceName(_ name: String) {
+        state.deviceName = name
+        if peripheralManager.isAdvertising {
+            stopAdvertising()
+            startAdvertising()
+        }
+    }
+
+    func updateBattery(_ level: UInt8) {
+        state.batteryLevel = level
+    }
+
+    func updateSteps(_ count: UInt32) {
+        state.stepCount = count
+    }
+
+    func updateHeartRate(_ value: UInt8) {
+        state.currentHeartRate = value
+    }
+
+    func updateSpo2(_ value: UInt8) {
+        state.currentSpo2 = value
+    }
+
+    func updateTemperatureC(_ value: Double) {
+        let clamped = max(0, min(6553.5, value))
+        state.temperatureTenthC = UInt16(clamped * 10)
+    }
+
+    func enableRealtime(_ enabled: Bool) {
+        state.realtimeEnabled = enabled
+    }
+
+    func sendCustomNotification(_ data: Data) {
+        enqueueNotification(data)
+    }
+
+    func sendRealtimeSnapshot() {
+        let packets = sendVariableResponse(command: 0x09, payload: realtimeStepPayload())
+        for packet in packets {
+            enqueueNotification(packet)
+        }
+    }
+
+    func statusText() -> String {
+        let time = deviceDate()
+        let scenarioStatus = scenarioEnabled ? "on" : "off"
+        return "name=\(state.deviceName) battery=\(state.batteryLevel) steps=\(state.stepCount) hr=\(state.currentHeartRate) spo2=\(state.currentSpo2) temp=\(Double(state.temperatureTenthC) / 10) subscribed=\(subscribedCentrals.count) time=\(time) ppg=\(state.ppgStreaming) scenario=\(scenarioStatus)"
+    }
+
+    func setScenarioEnabled(_ enabled: Bool) {
+        scenarioEnabled = enabled
+    }
+
+    func resetScenario(days: Int = 14) {
+        buildScenarioHistory(days: days)
+        scenarioTick = 0
+    }
+
+    func scenarioSummary() -> String {
+        let total = historyRecords.mapValues { $0.count }
+        let parts = total.map { String(format: "0x%02X=%d", $0.key, $0.value) }.sorted().joined(separator: " ")
+        return "scenario=\(scenarioEnabled ? "on" : "off") records{\(parts)}"
+    }
+
+    private func advanceScenario() {
+        scenarioTick &+= 1
+        let phase = Double(scenarioTick % 300) / 300.0 * Double.pi * 2
+        let hr = Int(72 + 10 * sin(phase))
+        let spo2 = 96 + (scenarioTick % 3)
+        let temp = 365 + Int(5 * sin(phase + 1.2))
+        let steps = UInt32(3 + (scenarioTick % 6))
+
+        state.currentHeartRate = UInt8(max(55, min(120, hr)))
+        state.currentSpo2 = UInt8(max(90, min(99, spo2)))
+        state.temperatureTenthC = UInt16(max(340, min(380, temp)))
+        state.stepCount &+= steps
+
+        if scenarioTick % 600 == 0, state.batteryLevel > 10 {
+            state.batteryLevel &-= 1
+        }
+    }
+
+    private func historyPackets(command: UInt8, mode: UInt8) -> [Data] {
+        guard let records = historyRecords[command], !records.isEmpty else {
+            return [Data([command, 0xFF])]
+        }
+        if mode == 0x99 {
+            historyRecords[command] = []
+            return [makePacket(command: command, payload: [])]
+        }
+        var packets: [Data] = records.map { record in
+            Data([command] + record)
+        }
+        packets.append(Data([command, 0xFF]))
+        return packets
+    }
+
+    private func buildScenarioHistory(days: Int) {
+        var rng = SeededGenerator(seed: 0x2301)
+        var totalRecords: [[UInt8]] = []
+        var detailRecords: [[UInt8]] = []
+        var sleepRecords: [[UInt8]] = []
+        var hrRecords: [[UInt8]] = []
+        var singleHrRecords: [[UInt8]] = []
+        var hrvRecords: [[UInt8]] = []
+        var autoSpo2Records: [[UInt8]] = []
+        var manualSpo2Records: [[UInt8]] = []
+        var temperatureRecords: [[UInt8]] = []
+
+        var totalId: UInt8 = 0
+        var detailId: UInt8 = 0
+        var sleepId: UInt8 = 0
+        var hrId: UInt8 = 0
+        var singleHrId: UInt8 = 0
+        var hrvId: UInt8 = 0
+        var autoSpo2Id: UInt8 = 0
+        var manualSpo2Id: UInt8 = 0
+        var tempId: UInt8 = 0
+
+        for day in 0..<days {
+            let date = sampleDate(daysAgo: day, hour: 12, minute: 0, second: 0)
+            let stepBase = 5200 + Int(day) * 240 + randomInt(0...600, rng: &rng)
+            let steps = UInt32(max(1200, stepBase))
+            let exerciseMinutes = UInt32(18 + (day % 5) * 6)
+            let exerciseSeconds = exerciseMinutes * 60
+            let distance = UInt32(Double(steps) * Double(state.stepLengthCm) / 100000.0 * 100)
+            let calories = UInt32(Double(steps) * 0.04 * 100)
+            let goal = UInt16(min(state.stepGoal, 65535))
+            let activeMinutes = UInt32(10 + (day % 6) * 4)
+
+            totalRecords.append(totalActivityRecordPayload(
+                id: totalId,
+                date: date,
+                steps: steps,
+                exerciseSeconds: exerciseSeconds,
+                distance: distance,
+                calories: calories,
+                goal: goal,
+                activeMinutes: activeMinutes
+            ))
+            totalId &+= 1
+
+            let detailTimes = [7, 12, 19]
+            for hour in detailTimes {
+                let detailDate = sampleDate(daysAgo: day, hour: hour, minute: 30, second: 0)
+                let segmentBase = 10 + randomInt(-2...8, rng: &rng)
+                let segments = makeStepSegments(base: segmentBase, rng: &rng)
+                detailRecords.append(detailActivityRecordPayload(id: detailId, date: detailDate, segments: segments))
+                detailId &+= 1
+            }
+
+            let sleepStart = sampleDate(daysAgo: day + 1, hour: 23, minute: 10, second: 0)
+            let sleepStages = makeSleepStages(length: 119, rng: &rng)
+            let sleepPatternIndex = day % 5
+            let sleepTotalUnits: UInt8 = [10, 120, 120, 61, 120][sleepPatternIndex]
+            let sleepUnitLength: UInt8 = [2, 2, 5, 1, 5][sleepPatternIndex]
+            sleepRecords.append(sleepRecordPayload(
+                id: sleepId,
+                date: sleepStart,
+                unitLength: sleepUnitLength,
+                totalUnits: sleepTotalUnits,
+                stages: sleepStages
+            ))
+            sleepId &+= 1
+
+            let hrTimes = [6, 9, 12, 15, 18, 21]
+            for hour in hrTimes {
+                let hrDate = sampleDate(daysAgo: day, hour: hour, minute: 20, second: 0)
+                let base = 65 + randomInt(-4...12, rng: &rng)
+                let values = makeHrSeries(base: base, rng: &rng)
+                hrRecords.append(continuousHrRecordPayload(id: hrId, date: hrDate, values: values))
+                hrId &+= 1
+            }
+
+            let singleHrDate = sampleDate(daysAgo: day, hour: 6, minute: 50, second: 0)
+            let singleHr = UInt8(max(55, min(100, 70 + randomInt(-5...10, rng: &rng))))
+            singleHrRecords.append(singleHrRecordPayload(id: singleHrId, date: singleHrDate, value: singleHr))
+            singleHrId &+= 1
+
+            let hrvDate = sampleDate(daysAgo: day + 1, hour: 22, minute: 45, second: 0)
+            let hrv = UInt8(max(35, min(80, 55 + randomInt(-8...10, rng: &rng))))
+            let vascular = UInt8(max(10, min(30, 18 + randomInt(-5...6, rng: &rng))))
+            let hr = UInt8(max(55, min(95, 72 + randomInt(-6...8, rng: &rng))))
+            let stress = UInt8(max(8, min(30, 15 + randomInt(-4...8, rng: &rng))))
+            let systolic = UInt8(max(100, min(130, 120 + randomInt(-6...6, rng: &rng))))
+            let diastolic = UInt8(max(60, min(90, 80 + randomInt(-6...6, rng: &rng))))
+            hrvRecords.append(hrvRecordPayload(
+                id: hrvId,
+                date: hrvDate,
+                hrv: hrv,
+                vascular: vascular,
+                heartRate: hr,
+                stress: stress,
+                systolic: systolic,
+                diastolic: diastolic
+            ))
+            hrvId &+= 1
+
+            let spo2Date = sampleDate(daysAgo: day, hour: 8, minute: 15, second: 0)
+            let spo2 = UInt8(max(94, min(99, 97 + randomInt(-2...2, rng: &rng))))
+            autoSpo2Records.append(spo2RecordPayload(id: autoSpo2Id, date: spo2Date, value: spo2))
+            autoSpo2Id &+= 1
+
+            if day == 0 {
+                let manualDate = sampleDate(daysAgo: day, hour: 9, minute: 5, second: 0)
+                manualSpo2Records.append(spo2RecordPayload(id: manualSpo2Id, date: manualDate, value: spo2))
+                manualSpo2Id &+= 1
+            }
+
+            if day < 3 {
+                for slot in 0..<48 {
+                    let hour = slot / 2
+                    let minute = slot % 2 == 0 ? 0 : 30
+                    let tempDate = sampleDate(daysAgo: day, hour: hour, minute: minute, second: 59)
+                    let tempBase = 360 + randomInt(-10...15, rng: &rng)
+                    let temp = UInt16(max(330, min(380, tempBase)))
+                    temperatureRecords.append(temperatureRecordPayload(id: tempId, date: tempDate, value: temp))
+                    tempId &+= 1
+                }
+            }
+        }
+
+        historyRecords = [
+            0x51: totalRecords,
+            0x52: detailRecords,
+            0x53: sleepRecords,
+            0x54: hrRecords,
+            0x55: singleHrRecords,
+            0x56: hrvRecords,
+            0x60: manualSpo2Records,
+            0x62: temperatureRecords,
+            0x66: autoSpo2Records
+        ]
+
+        if let latest = totalRecords.first {
+            if latest.count >= 8 {
+                let steps = UInt32(latest[4])
+                    | (UInt32(latest[5]) << 8)
+                    | (UInt32(latest[6]) << 16)
+                    | (UInt32(latest[7]) << 24)
+                state.stepCount = steps
+            }
+        }
+    }
+
+    private func totalActivityRecordPayload(
+        id: UInt8,
+        date: Date,
+        steps: UInt32,
+        exerciseSeconds: UInt32,
+        distance: UInt32,
+        calories: UInt32,
+        goal: UInt16,
+        activeMinutes: UInt32
+    ) -> [UInt8] {
+        var payload: [UInt8] = [id]
+        payload.append(contentsOf: bcdDateBytes(date).prefix(3))
+        payload.append(contentsOf: uint32LE(steps))
+        payload.append(contentsOf: uint32LE(exerciseSeconds))
+        payload.append(contentsOf: uint32LE(distance))
+        payload.append(contentsOf: uint32LE(calories))
+        payload.append(contentsOf: uint16LE(goal))
+        payload.append(contentsOf: uint32LE(activeMinutes))
+        return payload
+    }
+
+    private func detailActivityRecordPayload(id: UInt8, date: Date, segments: [UInt8]) -> [UInt8] {
+        let paddedSegments = Array(segments.prefix(10)) + Array(repeating: 0, count: max(0, 10 - segments.count))
+        let steps = UInt16(min(65535, paddedSegments.reduce(0) { $0 + UInt16($1) }))
+        let calories = UInt16(min(65535, UInt32(steps) * 4))
+        let distance = UInt16(min(65535, UInt32(steps) * UInt32(state.stepLengthCm) / 100))
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: uint16LE(steps))
+        payload.append(contentsOf: uint16LE(calories))
+        payload.append(contentsOf: uint16LE(distance))
+        payload.append(contentsOf: paddedSegments)
+        return payload
+    }
+
+    private func sleepRecordPayload(
+        id: UInt8,
+        date: Date,
+        unitLength: UInt8,
+        totalUnits: UInt8,
+        stages: [UInt8]
+    ) -> [UInt8] {
+        var trimmed = Array(stages.prefix(119))
+        if trimmed.count < 119 {
+            trimmed.append(contentsOf: Array(repeating: 0, count: 119 - trimmed.count))
+        }
+        if Int(totalUnits) < trimmed.count {
+            for index in Int(totalUnits)..<trimmed.count {
+                trimmed[index] = 0
+            }
+        }
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(totalUnits)
+        payload.append(unitLength)
+        payload.append(contentsOf: trimmed)
+        return payload
+    }
+
+    private func continuousHrRecordPayload(id: UInt8, date: Date, values: [UInt8]) -> [UInt8] {
+        let padded = Array(values.prefix(15)) + Array(repeating: values.last ?? 70, count: max(0, 15 - values.count))
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: padded)
+        return payload
+    }
+
+    private func singleHrRecordPayload(id: UInt8, date: Date, value: UInt8) -> [UInt8] {
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(value)
+        return payload
+    }
+
+    private func hrvRecordPayload(
+        id: UInt8,
+        date: Date,
+        hrv: UInt8,
+        vascular: UInt8,
+        heartRate: UInt8,
+        stress: UInt8,
+        systolic: UInt8,
+        diastolic: UInt8
+    ) -> [UInt8] {
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: [hrv, vascular, heartRate, stress, systolic, diastolic])
+        return payload
+    }
+
+    private func spo2RecordPayload(id: UInt8, date: Date, value: UInt8) -> [UInt8] {
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(value)
+        return payload
+    }
+
+    private func temperatureRecordPayload(id: UInt8, date: Date, value: UInt16) -> [UInt8] {
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: uint16LE(value))
+        return payload
+    }
+
+    private func makeStepSegments(base: Int, rng: inout SeededGenerator) -> [UInt8] {
+        (0..<10).map { index in
+            let burst = index % 3 == 0 ? randomInt(2...6, rng: &rng) : 0
+            let noise = randomInt(-3...4, rng: &rng)
+            let value = max(0, base + burst + noise)
+            return UInt8(min(60, value))
+        }
+    }
+
+    private func makeSleepStages(length: Int, rng: inout SeededGenerator) -> [UInt8] {
+        guard length > 0 else { return [] }
+        var stages: [UInt8] = []
+        for i in 0..<length {
+            let progress = Double(i) / Double(length)
+            let stage: UInt8
+            if progress < 0.1 {
+                stage = 1
+            } else if progress < 0.55 {
+                stage = 2
+            } else if progress < 0.75 {
+                stage = 3
+            } else if progress < 0.8 {
+                stage = 5
+            } else {
+                stage = 2
+            }
+            if randomInt(0...40, rng: &rng) == 0 {
+                stages.append(1)
+            } else {
+                stages.append(stage)
+            }
+        }
+        return stages
+    }
+
+    private func makeHrSeries(base: Int, rng: inout SeededGenerator) -> [UInt8] {
+        (0..<15).map { idx in
+            let wave = Int(4 * sin(Double(idx) / 14.0 * Double.pi * 2))
+            let noise = randomInt(-2...3, rng: &rng)
+            let value = max(50, min(110, base + wave + noise))
+            return UInt8(value)
+        }
+    }
+
+    private func randomInt(_ range: ClosedRange<Int>, rng: inout SeededGenerator) -> Int {
+        Int.random(in: range, using: &rng)
+    }
+
+    // MARK: - CBPeripheralManagerDelegate
+
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        switch peripheral.state {
+        case .poweredOn:
+            setupServiceIfNeeded()
+        case .poweredOff:
+            log("Bluetooth powered off")
+        case .unauthorized:
+            log("Bluetooth unauthorized. Check Privacy & Security settings.")
+        case .unsupported:
+            log("Bluetooth unsupported")
+        case .resetting:
+            log("Bluetooth resetting")
+        case .unknown:
+            log("Bluetooth state unknown")
+        @unknown default:
+            log("Bluetooth state unhandled")
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        if let error {
+            log("Failed to add service: \(error)")
+            return
+        }
+        startAdvertising()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        subscribedCentrals.insert(central.identifier)
+        log("Central subscribed: \(central.identifier.uuidString)")
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        subscribedCentrals.remove(central.identifier)
+        log("Central unsubscribed: \(central.identifier.uuidString)")
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        if request.characteristic.uuid == notifyUUID {
+            request.value = lastNotification ?? Data(repeating: 0, count: 16)
+            peripheral.respond(to: request, withResult: .success)
+            return
+        }
+        if request.characteristic.uuid == auxWriteUUID {
+            request.value = Data([0x00])
+            peripheral.respond(to: request, withResult: .success)
+            return
+        }
+        peripheral.respond(to: request, withResult: .attributeNotFound)
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        for request in requests {
+            guard let value = request.value else {
+                peripheral.respond(to: request, withResult: .attributeNotFound)
+                continue
+            }
+            if request.characteristic.uuid == auxWriteUUID {
+                peripheral.respond(to: request, withResult: .success)
+                continue
+            }
+            guard request.characteristic.uuid == writeUUID else {
+                peripheral.respond(to: request, withResult: .attributeNotFound)
+                continue
+            }
+            if value.count != 16 {
+                log("Write length \(value.count) not supported")
+                if let cmd = value.first {
+                    enqueueNotification(errorResponse(for: cmd))
+                }
+                peripheral.respond(to: request, withResult: .invalidAttributeValueLength)
+                continue
+            }
+
+            let bytes = [UInt8](value)
+            log("RX: \(hex(bytes))")
+            if !crcValid(bytes) {
+                log("CRC invalid")
+                enqueueNotification(errorResponse(for: bytes[0]))
+                peripheral.respond(to: request, withResult: .success)
+                continue
+            }
+
+            let responses = handleCommand(bytes)
+            for response in responses {
+                enqueueNotification(response)
+            }
+            peripheral.respond(to: request, withResult: .success)
+        }
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        flushPendingNotifications()
+    }
+
+    // MARK: - GATT Setup
+
+    private func setupServiceIfNeeded() {
+        if notifyCharacteristic != nil {
+            return
+        }
+        let writeChar = CBMutableCharacteristic(
+            type: writeUUID,
+            properties: [.write, .writeWithoutResponse],
+            value: nil,
+            permissions: [.writeable]
+        )
+        let notifyChar = CBMutableCharacteristic(
+            type: notifyUUID,
+            properties: [.notify, .read],
+            value: nil,
+            permissions: [.readable]
+        )
+        let service = CBMutableService(type: serviceUUID, primary: true)
+        service.characteristics = [writeChar, notifyChar]
+        writeCharacteristic = writeChar
+        notifyCharacteristic = notifyChar
+        peripheralManager.add(service)
+
+        let auxWriteChar = CBMutableCharacteristic(
+            type: auxWriteUUID,
+            properties: [.read, .write, .writeWithoutResponse],
+            value: nil,
+            permissions: [.readable, .writeable]
+        )
+        let auxNotifyChar = CBMutableCharacteristic(
+            type: auxNotifyUUID,
+            properties: [.notify],
+            value: nil,
+            permissions: []
+        )
+        let auxService = CBMutableService(type: auxServiceUUID, primary: true)
+        auxService.characteristics = [auxWriteChar, auxNotifyChar]
+        auxWriteCharacteristic = auxWriteChar
+        auxNotifyCharacteristic = auxNotifyChar
+        peripheralManager.add(auxService)
+    }
+
+    private func makeManufacturerData() -> Data {
+        let companyID = state.manufacturerCompanyID
+        var bytes: [UInt8] = [
+            UInt8(companyID & 0x00FF),
+            UInt8((companyID & 0xFF00) >> 8)
+        ]
+        bytes.append(contentsOf: state.manufacturerPayload)
+        return Data(bytes)
+    }
+
+    // MARK: - Command Handling
+
+    private func handleCommand(_ bytes: [UInt8]) -> [Data] {
+        let cmd = bytes[0]
+        switch cmd {
+        case 0x01:
+            setDeviceTime(bytes)
+            return [makePacket(command: cmd, payload: [state.maxPacketLength])]
+        case 0x41:
+            return [makePacket(command: cmd, payload: getTimePayload())]
+        case 0x02:
+            setPersonalInfo(bytes)
+            return [makePacket(command: cmd, payload: [])]
+        case 0x42:
+            return [makePacket(command: cmd, payload: getPersonalInfoPayload())]
+        case 0x05:
+            setDeviceId(bytes)
+            return [makePacket(command: cmd, payload: [])]
+        case 0x07:
+            return [makePacket(command: cmd, payload: getStepGoalPayload())]
+        case 0x08:
+            setStepGoal(bytes)
+            return [makePacket(command: cmd, payload: [])]
+        case 0x09:
+            handleRealtimeRequest(bytes)
+            return sendVariableResponse(command: cmd, payload: realtimeStepPayload())
+        case 0x12:
+            return [makePacket(command: cmd, payload: [])]
+        case 0x13:
+            return [makePacket(command: cmd, payload: getBatteryPayload())]
+        case 0x16:
+            return [makePacket(command: cmd, payload: [])]
+        case 0x19:
+            return [makePacket(command: cmd, payload: [])]
+        case 0x21:
+            return [makePacket(command: cmd, payload: getChipIdPayload())]
+        case 0x22:
+            return [makePacket(command: cmd, payload: getMacPayload())]
+        case 0x27:
+            return [makePacket(command: cmd, payload: getVersionPayload())]
+        case 0x28:
+            return handleMeasurementCommand(bytes)
+        case 0x2A:
+            setAutoSchedule(bytes)
+            return [makePacket(command: cmd, payload: [])]
+        case 0x2B:
+            return [makePacket(command: cmd, payload: getAutoSchedulePayload(type: bytes.count > 1 ? bytes[1] : 1))]
+        case 0x2E:
+            return [makePacket(command: cmd, payload: [])]
+        case 0x3D:
+            setDeviceName(bytes)
+            return [makePacket(command: cmd, payload: getDeviceNamePayload())]
+        case 0x3E:
+            return [makePacket(command: cmd, payload: getDeviceNamePayload())]
+        case 0x51:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x52:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x53:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x54:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x55:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x56:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x60:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x62:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x63:
+            return [makePacket(command: cmd, payload: [])]
+        case 0x66:
+            if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
+            return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x78:
+            return handlePpgCommand(bytes)
+        case 0x81:
+            return [makePacket(command: cmd, payload: [bytes.count > 4 ? bytes[4] : 0x00])]
+        case 0x82:
+            return [makePacket(command: cmd, payload: [])]
+        default:
+            log("Unhandled command 0x\(String(format: "%02X", cmd))")
+            return [makePacket(command: cmd, payload: [])]
+        }
+    }
+
+    private func setDeviceTime(_ bytes: [UInt8]) {
+        guard bytes.count >= 7 else { return }
+        let year = bcdToInt(bytes[1])
+        let month = bcdToInt(bytes[2])
+        let day = bcdToInt(bytes[3])
+        let hour = bcdToInt(bytes[4])
+        let minute = bcdToInt(bytes[5])
+        let second = bcdToInt(bytes[6])
+        var components = DateComponents()
+        components.calendar = Calendar.current
+        components.year = 2000 + year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        if let date = components.date {
+            state.timeOffsetSeconds = date.timeIntervalSinceNow
+        }
+    }
+
+    private func setPersonalInfo(_ bytes: [UInt8]) {
+        guard bytes.count >= 6 else { return }
+        state.gender = bytes[1]
+        state.age = bytes[2]
+        state.heightCm = bytes[3]
+        state.weightKg = bytes[4]
+        state.stepLengthCm = bytes[5]
+    }
+
+    private func setDeviceId(_ bytes: [UInt8]) {
+        guard bytes.count >= 7 else { return }
+        state.deviceId = Array(bytes[1...6])
+    }
+
+    private func setStepGoal(_ bytes: [UInt8]) {
+        guard bytes.count >= 5 else { return }
+        let goal = UInt32(bytes[1])
+            | (UInt32(bytes[2]) << 8)
+            | (UInt32(bytes[3]) << 16)
+            | (UInt32(bytes[4]) << 24)
+        state.stepGoal = goal
+    }
+
+    private func getStepGoalPayload() -> [UInt8] {
+        uint32LE(state.stepGoal)
+    }
+
+    private func setDeviceName(_ bytes: [UInt8]) {
+        guard bytes.count >= 2 else { return }
+        var nameBytes = Array(bytes[1..<bytes.count])
+        if let terminator = nameBytes.firstIndex(of: 0x00) {
+            nameBytes = Array(nameBytes[0..<terminator])
+        }
+        if let name = String(bytes: nameBytes, encoding: .utf8), !name.isEmpty {
+            updateDeviceName(name)
+        }
+    }
+
+    private func getDeviceNamePayload() -> [UInt8] {
+        let nameBytes = Array(state.deviceName.utf8.prefix(21))
+        var payload = nameBytes
+        if payload.count < 21 {
+            payload.append(contentsOf: Array(repeating: 0x00, count: 21 - payload.count))
+        }
+        return payload
+    }
+
+    private func setAutoSchedule(_ bytes: [UInt8]) {
+        guard bytes.count >= 10 else { return }
+        let interval = UInt16(bytes[7]) | (UInt16(bytes[8]) << 8)
+        let schedule = AutoSchedule(
+            mode: bytes[1],
+            startHourBcd: bytes[2],
+            startMinuteBcd: bytes[3],
+            endHourBcd: bytes[4],
+            endMinuteBcd: bytes[5],
+            weekMask: bytes[6],
+            intervalMinutes: interval,
+            dataType: bytes[9]
+        )
+        state.autoSchedules[schedule.dataType] = schedule
+    }
+
+    private func getAutoSchedulePayload(type: UInt8) -> [UInt8] {
+        let schedule = state.autoSchedules[type] ?? defaultAutoSchedule(type: type)
+        let interval = uint16LE(schedule.intervalMinutes)
+        return [
+            schedule.mode,
+            schedule.startHourBcd,
+            schedule.startMinuteBcd,
+            schedule.endHourBcd,
+            schedule.endMinuteBcd,
+            schedule.weekMask,
+            interval[0],
+            interval[1],
+            schedule.dataType
+        ]
+    }
+
+    private func handleMeasurementCommand(_ bytes: [UInt8]) -> [Data] {
+        guard bytes.count >= 3 else { return [makePacket(command: 0x28, payload: [])] }
+        let measureType = bytes[1]
+        let toggle = bytes[2]
+
+        if measureType == 0x80 {
+            let activeType = activeMeasurementType ?? 0x00
+            return [makePacket(command: 0x28, payload: [0x80, activeType, 0x00, 0x00, 0x00, 0x00, 0x00])]
+        }
+
+        if toggle == 1 {
+            activeMeasurementType = measureType
+        } else {
+            activeMeasurementType = nil
+        }
+
+        return [makePacket(command: 0x28, payload: [measureType, toggle, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    }
+
+    private func handlePpgCommand(_ bytes: [UInt8]) -> [Data] {
+        guard bytes.count >= 3 else { return [makePacket(command: 0x78, payload: [])] }
+        let mode = bytes[1]
+        let status = bytes[2]
+
+        switch mode {
+        case 1:
+            state.ppgStreaming = true
+            state.ppgPhase = 0
+            return [makePacket(command: 0x78, payload: [0x00, 0x01])]
+        case 2:
+            return [makePacket(command: 0x78, payload: [status, 0x02])]
+        case 3:
+            state.ppgStreaming = false
+            return [makePacket(command: 0x78, payload: [0x00, 0x03])]
+        case 4:
+            return [makePacket(command: 0x78, payload: [status, 0x04])]
+        case 5:
+            state.ppgStreaming = false
+            return [makePacket(command: 0x78, payload: [0x00, 0x05])]
+        default:
+            state.ppgStreaming = false
+            return [makePacket(command: 0x78, payload: [0x00, mode])]
+        }
+    }
+
+    private func handleRealtimeRequest(_ bytes: [UInt8]) {
+        guard bytes.count >= 3 else { return }
+        let enabled = bytes[1] == 1
+        state.realtimeEnabled = enabled
+    }
+
+    private func getTimePayload() -> [UInt8] {
+        let date = deviceDate()
+        var payload = bcdDateBytes(date)
+        payload.append(UInt8(Calendar.current.component(.weekday, from: date)))
+        payload.append(state.maxPacketLength)
+        payload.append(contentsOf: Array(repeating: 0, count: 6))
+        return payload
+    }
+
+    private func getPersonalInfoPayload() -> [UInt8] {
+        var payload: [UInt8] = [
+            state.gender,
+            state.age,
+            state.heightCm,
+            state.weightKg,
+            state.stepLengthCm
+        ]
+        payload.append(contentsOf: state.deviceId)
+        payload.append(contentsOf: Array(repeating: 0, count: 3))
+        return payload
+    }
+
+    private func getBatteryPayload() -> [UInt8] {
+        let voltageBytes = uint16LE(state.voltageMv)
+        let tempBytes = uint16LE(state.temperatureTenthC)
+        var payload: [UInt8] = [
+            state.batteryLevel,
+            0x00,
+            voltageBytes[0],
+            voltageBytes[1],
+            0x00,
+            tempBytes[0],
+            tempBytes[1]
+        ]
+        payload.append(contentsOf: Array(repeating: 0, count: 7))
+        return payload
+    }
+
+    private func getMacPayload() -> [UInt8] {
+        var payload = state.macAddress
+        payload.append(contentsOf: Array(repeating: 0, count: 8))
+        return payload
+    }
+
+    private func getVersionPayload() -> [UInt8] {
+        var payload = state.versionBCD
+        payload.append(contentsOf: state.versionDateBCD)
+        payload.append(contentsOf: Array(repeating: 0, count: 7))
+        return payload
+    }
+
+    private func getChipIdPayload() -> [UInt8] {
+        RingState.randomBytes(count: 14)
+    }
+
+    private func isDeleteRequest(_ bytes: [UInt8]) -> Bool {
+        bytes.count > 1 && bytes[1] == 0x99
+    }
+
+    private func totalActivityPayload() -> [UInt8] {
+        var payload: [UInt8] = []
+        for day in 0..<7 {
+            let date = sampleDate(daysAgo: day, hour: 12, minute: 0, second: 0)
+            let baseSteps = 4500 + day * 620
+            let swing = day % 2 == 0 ? 280 : -180
+            let steps = UInt32(max(1200, baseSteps + swing))
+            let exerciseSeconds = UInt32(1500 + day * 220)
+            let distance = UInt32(Double(steps) * Double(state.stepLengthCm) / 100000.0 * 100)
+            let calories = UInt32(Double(steps) * 0.04 * 100)
+            let goal = UInt16(min(state.stepGoal, 65535))
+            let fastMinutes = UInt32(18 + day * 6)
+            payload.append(contentsOf: totalActivityRecord(id: UInt8(day), date: date, steps: steps, exerciseSeconds: exerciseSeconds, distance: distance, calories: calories, goal: goal, fastMinutes: fastMinutes))
+        }
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func detailActivityPayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 0, hour: 9, minute: 30, second: 0)
+        let minuteSteps: [UInt8] = (0..<60).map { index in
+            let wave = 8 * sin(Double(index) / 60.0 * Double.pi * 2)
+            let burst = index % 11 == 0 ? 6 : 0
+            let value = max(0, Int(14 + wave) + burst)
+            return UInt8(min(60, value))
+        }
+        let steps = UInt16(min(65535, minuteSteps.reduce(0) { $0 + UInt16($1) }))
+        let calories = UInt16(min(65535, UInt32(steps) * 4))
+        let distance = UInt16(min(65535, UInt32(steps) * UInt32(state.stepLengthCm) / 100))
+
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: uint16LE(steps))
+        payload.append(contentsOf: uint16LE(calories))
+        payload.append(contentsOf: uint16LE(distance))
+        payload.append(contentsOf: minuteSteps)
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func sleepPayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 1, hour: 23, minute: 10, second: 0)
+        let sleepData = Array(repeating: UInt8(1), count: 30)
+            + Array(repeating: UInt8(2), count: 90)
+            + Array(repeating: UInt8(1), count: 30)
+            + Array(repeating: UInt8(2), count: 60)
+            + Array(repeating: UInt8(1), count: 30)
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(UInt8(min(255, sleepData.count)))
+        payload.append(contentsOf: sleepData)
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func heartRatePayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 0, hour: 7, minute: 20, second: 0)
+        let values: [UInt8] = [68, 70, 72, 75, 78, 80, 77, 74, 73, 71, 69, 70, 72, 74, 76]
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: values)
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func singleHeartPayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 0, hour: 6, minute: 50, second: 0)
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(state.currentHeartRate)
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func hrvPayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 2, hour: 22, minute: 45, second: 0)
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: [55, 18, state.currentHeartRate, 15, 120, 80])
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func temperaturePayload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 0, hour: 8, minute: 10, second: 0)
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(contentsOf: uint16LE(state.temperatureTenthC))
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func spo2Payload() -> [UInt8] {
+        let date = sampleDate(daysAgo: 0, hour: 8, minute: 15, second: 0)
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint16LE(1))
+        payload.append(contentsOf: bcdDateBytes(date))
+        payload.append(state.currentSpo2)
+        payload.append(0xFF)
+        return payload
+    }
+
+    private func sendVariableResponse(command: UInt8, payload: [UInt8]) -> [Data] {
+        var bytes = [command]
+        bytes.append(contentsOf: payload)
+        let maxLen = min(180, bytes.count)
+        if bytes.isEmpty {
+            return [Data()]
+        }
+
+        var packets: [Data] = []
+        var index = 0
+        while index < bytes.count {
+            let end = min(index + maxLen, bytes.count)
+            let chunk = Data(bytes[index..<end])
+            packets.append(chunk)
+            index = end
+        }
+        return packets
+    }
+
+    private func realtimeStepPayload() -> [UInt8] {
+        let steps = state.stepCount
+        let calories = UInt32(Double(steps) * 0.04 * 100)
+        let distance = UInt32(Double(steps) * Double(state.stepLengthCm) / 100000.0 * 100)
+        let exerciseSeconds = UInt32(max(60, Int(steps / 2)))
+        let activeMinutes = UInt32(exerciseSeconds / 60)
+
+        var payload: [UInt8] = []
+        payload.append(contentsOf: uint32LE(steps))
+        payload.append(contentsOf: uint32LE(calories))
+        payload.append(contentsOf: uint32LE(distance))
+        payload.append(contentsOf: uint32LE(exerciseSeconds))
+        payload.append(contentsOf: uint32LE(activeMinutes))
+        payload.append(state.currentHeartRate)
+        payload.append(contentsOf: uint16LE(state.temperatureTenthC))
+        return payload
+    }
+
+    // MARK: - Notifications
+
+    private func enqueueNotification(_ data: Data) {
+        guard let notifyCharacteristic else {
+            return
+        }
+        lastNotification = data
+        if !peripheralManager.updateValue(data, for: notifyCharacteristic, onSubscribedCentrals: nil) {
+            pendingNotifications.append(data)
+        }
+    }
+
+    private func flushPendingNotifications() {
+        guard let notifyCharacteristic else { return }
+        while !pendingNotifications.isEmpty {
+            let next = pendingNotifications[0]
+            if peripheralManager.updateValue(next, for: notifyCharacteristic, onSubscribedCentrals: nil) {
+                pendingNotifications.removeFirst()
+            } else {
+                break
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func setupRealtimeTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.scenarioEnabled {
+                self.advanceScenario()
+            } else if self.state.realtimeEnabled {
+                self.state.stepCount &+= UInt32(Int.random(in: 1...5))
+                self.state.currentHeartRate = UInt8(Int.random(in: 65...90))
+                self.state.currentSpo2 = UInt8(Int.random(in: 95...99))
+                let tempDelta = Int.random(in: -1...1)
+                let temp = Int(self.state.temperatureTenthC) + tempDelta
+                self.state.temperatureTenthC = UInt16(max(340, min(380, temp)))
+            }
+            guard self.state.realtimeEnabled else { return }
+            let packets = self.sendVariableResponse(command: 0x09, payload: self.realtimeStepPayload())
+            for packet in packets {
+                self.enqueueNotification(packet)
+            }
+        }
+        timer.resume()
+        realtimeTimer = timer
+    }
+
+    private func setupMeasurementTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard let type = self.activeMeasurementType else { return }
+            self.state.currentHeartRate = UInt8(Int.random(in: 65...95))
+            self.state.currentSpo2 = UInt8(Int.random(in: 94...99))
+            let payload = self.measurementPayload(type: type)
+            let packet = self.makePacket(command: 0x28, payload: payload)
+            self.enqueueNotification(packet)
+        }
+        timer.resume()
+        measurementTimer = timer
+    }
+
+    private func setupPpgTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + 1, repeating: 0.2)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard self.state.ppgStreaming else { return }
+            let payload = self.ppgSamplePayload(sampleCount: 16)
+            let packets = self.sendVariableResponse(command: 0x67, payload: payload)
+            for packet in packets {
+                self.enqueueNotification(packet)
+            }
+        }
+        timer.resume()
+        ppgTimer = timer
+    }
+
+    private func seedAutoSchedules() {
+        for type in 1...4 {
+            state.autoSchedules[UInt8(type)] = defaultAutoSchedule(type: UInt8(type))
+        }
+    }
+
+    private func defaultAutoSchedule(type: UInt8) -> AutoSchedule {
+        let interval: UInt16
+        let mode: UInt8
+        switch type {
+        case 1:
+            interval = 10
+            mode = 2
+        case 2:
+            interval = 30
+            mode = 2
+        case 3:
+            interval = 30
+            mode = 0
+        case 4:
+            interval = 60
+            mode = 2
+        default:
+            interval = 30
+            mode = 2
+        }
+        return AutoSchedule(
+            mode: mode,
+            startHourBcd: intToBcd(0),
+            startMinuteBcd: intToBcd(0),
+            endHourBcd: intToBcd(23),
+            endMinuteBcd: intToBcd(59),
+            weekMask: 0xFF,
+            intervalMinutes: interval,
+            dataType: type
+        )
+    }
+
+    private func measurementPayload(type: UInt8) -> [UInt8] {
+        let hrv: UInt8 = 55
+        let fatigue: UInt8 = 15
+        let systolic: UInt8 = 120
+        let diastolic: UInt8 = 80
+        return [type, state.currentHeartRate, state.currentSpo2, hrv, fatigue, systolic, diastolic]
+    }
+
+    private func ppgSamplePayload(sampleCount: Int) -> [UInt8] {
+        let heartHz = max(0.8, Double(state.currentHeartRate) / 60.0)
+        let phaseStep = (Double.pi * 2 * heartHz) / state.ppgSampleRateHz
+        let baseline = Double(state.ppgBaseline)
+        let amplitude = Double(state.ppgAmplitude)
+        var payload: [UInt8] = [0x00, 0x00]
+
+        for _ in 0..<sampleCount {
+            let noise = Double(Int.random(in: -12...12))
+            let value = baseline + amplitude * sin(state.ppgPhase) + noise
+            let clamped = max(0, min(4095, Int(value.rounded())))
+            let word = UInt16(clamped)
+            payload.append(UInt8((word >> 8) & 0xFF))
+            payload.append(UInt8(word & 0xFF))
+            state.ppgPhase += phaseStep
+            if state.ppgPhase > Double.pi * 2 {
+                state.ppgPhase -= Double.pi * 2
+            }
+        }
+
+        return payload
+    }
+
+    private func sampleDate(daysAgo: Int, hour: Int, minute: Int, second: Int) -> Date {
+        let calendar = Calendar.current
+        let base = calendar.date(byAdding: .day, value: -daysAgo, to: Date()) ?? Date()
+        var components = calendar.dateComponents([.year, .month, .day], from: base)
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        return calendar.date(from: components) ?? base
+    }
+
+    private func totalActivityRecord(id: UInt8, date: Date, steps: UInt32, exerciseSeconds: UInt32, distance: UInt32, calories: UInt32, goal: UInt16, fastMinutes: UInt32) -> [UInt8] {
+        var payload: [UInt8] = [id]
+        payload.append(contentsOf: bcdDateBytes(date).prefix(3))
+        payload.append(contentsOf: uint32LE(steps))
+        payload.append(contentsOf: uint32LE(exerciseSeconds))
+        payload.append(contentsOf: uint32LE(distance))
+        payload.append(contentsOf: uint32LE(calories))
+        payload.append(contentsOf: uint16LE(goal))
+        payload.append(contentsOf: uint32LE(fastMinutes))
+        return payload
+    }
+
+    private func uint16LE(_ value: UInt16) -> [UInt8] {
+        [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF)]
+    }
+
+    private func uint32LE(_ value: UInt32) -> [UInt8] {
+        [
+            UInt8(value & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 24) & 0xFF)
+        ]
+    }
+
+    private func deviceDate() -> Date {
+        Date().addingTimeInterval(state.timeOffsetSeconds)
+    }
+
+    private func bcdDateBytes(_ date: Date) -> [UInt8] {
+        let calendar = Calendar.current
+        let year = calendar.component(.year, from: date) % 100
+        let month = calendar.component(.month, from: date)
+        let day = calendar.component(.day, from: date)
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let second = calendar.component(.second, from: date)
+        return [
+            intToBcd(year),
+            intToBcd(month),
+            intToBcd(day),
+            intToBcd(hour),
+            intToBcd(minute),
+            intToBcd(second)
+        ]
+    }
+
+    private func intToBcd(_ value: Int) -> UInt8 {
+        let tens = value / 10
+        let ones = value % 10
+        return UInt8((tens << 4) | ones)
+    }
+
+    private func bcdToInt(_ value: UInt8) -> Int {
+        let tens = Int(value >> 4)
+        let ones = Int(value & 0x0F)
+        return tens * 10 + ones
+    }
+
+    private func makePacket(command: UInt8, payload: [UInt8]) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        bytes[0] = command
+        let copyCount = min(14, payload.count)
+        if copyCount > 0 {
+            for i in 0..<copyCount {
+                bytes[1 + i] = payload[i]
+            }
+        }
+        bytes[15] = crcByte(for: bytes)
+        return Data(bytes)
+    }
+
+    private func errorResponse(for command: UInt8) -> Data {
+        let errorCmd = command | 0x80
+        return makePacket(command: errorCmd, payload: [])
+    }
+
+    private func crcValid(_ bytes: [UInt8]) -> Bool {
+        return bytes.count == 16 && bytes[15] == crcByte(for: bytes)
+    }
+
+    private func crcByte(for bytes: [UInt8]) -> UInt8 {
+        var sum: UInt8 = 0
+        for i in 0..<15 {
+            sum &+= bytes[i]
+        }
+        return sum
+    }
+
+    private func hex(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+    }
+
+    private func log(_ message: String) {
+        print("[RingSim] \(message)")
+    }
+}
+
+final class CommandLineInterface: @unchecked Sendable {
+    private let simulator: RingSimulator
+
+    init(simulator: RingSimulator) {
+        self.simulator = simulator
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.readLoop()
+        }
+        print(helpText())
+    }
+
+    private func readLoop() {
+        while let line = readLine() {
+            handle(line: line)
+        }
+    }
+
+    private func handle(line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let parts = trimmed.split(separator: " ").map(String.init)
+        let command = parts[0].lowercased()
+
+        switch command {
+        case "help":
+            print(helpText())
+        case "status":
+            print(simulator.statusText())
+        case "scenario":
+            guard parts.count >= 2 else {
+                print("Usage: scenario on|off|reset|status [days]")
+                return
+            }
+            switch parts[1].lowercased() {
+            case "on":
+                simulator.setScenarioEnabled(true)
+            case "off":
+                simulator.setScenarioEnabled(false)
+            case "reset":
+                let days = parts.count >= 3 ? Int(parts[2]) ?? 14 : 14
+                simulator.resetScenario(days: max(1, days))
+            case "status":
+                print(simulator.scenarioSummary())
+            default:
+                print("Usage: scenario on|off|reset|status [days]")
+            }
+        case "name":
+            guard parts.count >= 2 else {
+                print("Usage: name <device-name>")
+                return
+            }
+            simulator.updateDeviceName(parts[1])
+        case "battery":
+            guard parts.count >= 2, let value = UInt8(parts[1]) else {
+                print("Usage: battery <0-100>")
+                return
+            }
+            simulator.updateBattery(value)
+        case "hr":
+            guard parts.count >= 2, let value = UInt8(parts[1]) else {
+                print("Usage: hr <bpm>")
+                return
+            }
+            simulator.updateHeartRate(value)
+        case "spo2":
+            guard parts.count >= 2, let value = UInt8(parts[1]) else {
+                print("Usage: spo2 <0-100>")
+                return
+            }
+            simulator.updateSpo2(value)
+        case "temp":
+            guard parts.count >= 2, let value = Double(parts[1]) else {
+                print("Usage: temp <celsius>")
+                return
+            }
+            simulator.updateTemperatureC(value)
+        case "steps":
+            guard parts.count >= 2, let value = UInt32(parts[1]) else {
+                print("Usage: steps <count>")
+                return
+            }
+            simulator.updateSteps(value)
+            simulator.sendRealtimeSnapshot()
+        case "realtime":
+            guard parts.count >= 2 else {
+                print("Usage: realtime on|off")
+                return
+            }
+            let enabled = parts[1].lowercased() == "on"
+            simulator.enableRealtime(enabled)
+        case "advertise":
+            guard parts.count >= 2 else {
+                print("Usage: advertise on|off")
+                return
+            }
+            if parts[1].lowercased() == "on" {
+                simulator.startAdvertising()
+            } else {
+                simulator.stopAdvertising()
+            }
+        case "send":
+            guard parts.count >= 2 else {
+                print("Usage: send <hex-bytes>")
+                return
+            }
+            let hexString = parts.dropFirst().joined()
+            guard let data = parseHex(hexString) else {
+                print("Invalid hex payload")
+                return
+            }
+            simulator.sendCustomNotification(data)
+        default:
+            print("Unknown command. Type 'help'.")
+        }
+    }
+
+    private func parseHex(_ string: String) -> Data? {
+        let cleaned = string
+            .replacingOccurrences(of: "0x", with: "")
+            .replacingOccurrences(of: "0X", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: ",", with: "")
+        guard cleaned.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        var index = cleaned.startIndex
+        while index < cleaned.endIndex {
+            let nextIndex = cleaned.index(index, offsetBy: 2)
+            let byteString = String(cleaned[index..<nextIndex])
+            guard let byte = UInt8(byteString, radix: 16) else { return nil }
+            bytes.append(byte)
+            index = nextIndex
+        }
+
+        if bytes.count == 15 {
+            var withCrc = bytes
+            withCrc.append(crcByte(for: withCrc))
+            return Data(withCrc)
+        }
+        if bytes.count == 16 {
+            return Data(bytes)
+        }
+        return nil
+    }
+
+    private func crcByte(for bytes: [UInt8]) -> UInt8 {
+        var sum: UInt8 = 0
+        for i in 0..<min(15, bytes.count) {
+            sum &+= bytes[i]
+        }
+        return sum
+    }
+
+    private func helpText() -> String {
+        return """
+Commands:
+  help                     Show this help
+  status                   Show current simulator state
+  scenario on|off          Enable or disable scenario playback
+  scenario reset [days]    Rebuild scenario history (default 14 days)
+  scenario status          Show scenario record counts
+  name <device-name>       Set BLE advertised name
+  advertise on|off         Toggle advertising
+  battery <0-100>          Set battery percentage
+  hr <bpm>                 Set current heart rate
+  spo2 <0-100>             Set current SpO2 percentage
+  temp <celsius>           Set temperature in Celsius
+  steps <count>            Set step count and send one realtime packet
+  realtime on|off          Enable or disable periodic realtime steps
+  send <hex-bytes>         Send a raw 15 or 16 byte packet (CRC auto for 15)
+"""
+    }
+}
+
+let simulator = RingSimulator()
+let cli = CommandLineInterface(simulator: simulator)
+cli.start()
+RunLoop.main.run()
