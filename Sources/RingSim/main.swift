@@ -83,6 +83,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     private var pendingNotifications: [Data] = []
     private var lastNotification: Data?
     private var subscribedCentrals: Set<UUID> = []
+    private var activeSubscriptionCounts: [UUID: Int] = [:]
 
     private var state = RingState()
     private var realtimeTimer: DispatchSourceTimer?
@@ -530,12 +531,14 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         case .poweredOn:
             setupServiceIfNeeded()
         case .poweredOff:
+            clearGattState()
             log("Bluetooth powered off")
         case .unauthorized:
             log("Bluetooth unauthorized. Check Privacy & Security settings.")
         case .unsupported:
             log("Bluetooth unsupported")
         case .resetting:
+            clearGattState()
             log("Bluetooth resetting")
         case .unknown:
             log("Bluetooth state unknown")
@@ -553,12 +556,24 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-        subscribedCentrals.insert(central.identifier)
+        let centralID = central.identifier
+        subscribedCentrals.insert(centralID)
+        activeSubscriptionCounts[centralID, default: 0] += 1
         log("Central subscribed: \(central.identifier.uuidString)")
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
-        subscribedCentrals.remove(central.identifier)
+        let centralID = central.identifier
+        let nextCount = (activeSubscriptionCounts[centralID] ?? 1) - 1
+        if nextCount <= 0 {
+            activeSubscriptionCounts.removeValue(forKey: centralID)
+            subscribedCentrals.remove(centralID)
+        } else {
+            activeSubscriptionCounts[centralID] = nextCount
+        }
+        if activeSubscriptionCounts.isEmpty {
+            rebuildGattDatabase()
+        }
         log("Central unsubscribed: \(central.identifier.uuidString)")
     }
 
@@ -663,6 +678,31 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         peripheralManager.add(auxService)
     }
 
+    private func clearGattState() {
+        writeCharacteristic = nil
+        notifyCharacteristic = nil
+        auxWriteCharacteristic = nil
+        auxNotifyCharacteristic = nil
+        pendingNotifications.removeAll()
+        lastNotification = nil
+        subscribedCentrals.removeAll()
+        activeSubscriptionCounts.removeAll()
+    }
+
+    private func rebuildGattDatabase() {
+        guard peripheralManager.state == .poweredOn else {
+            clearGattState()
+            return
+        }
+        if peripheralManager.isAdvertising {
+            peripheralManager.stopAdvertising()
+        }
+        peripheralManager.removeAllServices()
+        clearGattState()
+        setupServiceIfNeeded()
+        log("GATT database rebuilt")
+    }
+
     private func makeManufacturerData() -> Data {
         let companyID = state.manufacturerCompanyID
         var bytes: [UInt8] = [
@@ -756,6 +796,8 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         case 0x66:
             if isDeleteRequest(bytes) { return [makePacket(command: cmd, payload: [])] }
             return historyPackets(command: cmd, mode: bytes.count > 1 ? bytes[1] : 0x00)
+        case 0x4B:
+            return [makePacket(command: cmd, payload: [])]
         case 0x78:
             return handlePpgCommand(bytes)
         case 0x81:
