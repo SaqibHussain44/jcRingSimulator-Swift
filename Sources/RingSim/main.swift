@@ -67,6 +67,18 @@ private struct SeededGenerator: RandomNumberGenerator {
     }
 }
 
+private struct SleepConfig {
+    let unitMinutes: Int
+    let awakeMinutes: Int
+    let remMinutes: Int
+    let lightMinutes: Int
+    let deepMinutes: Int
+
+    var totalMinutes: Int {
+        awakeMinutes + remMinutes + lightMinutes + deepMinutes
+    }
+}
+
 final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     private let serviceUUID = CBUUID(string: "FFF0")
     private let writeUUID = CBUUID(string: "FFF6")
@@ -93,6 +105,8 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     private var historyRecords: [UInt8: [[UInt8]]] = [:]
     private var scenarioEnabled = false
     private var scenarioTick = 0
+    private var customSleepConfig: SleepConfig?
+    private var nextTemperatureRecordId: UInt8 = 0
 
     override init() {
         super.init()
@@ -153,6 +167,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     func updateTemperatureC(_ value: Double) {
         let clamped = max(0, min(6553.5, value))
         state.temperatureTenthC = UInt16(clamped * 10)
+        appendTemperatureRecord(value: state.temperatureTenthC, date: deviceDate())
     }
 
     func enableRealtime(_ enabled: Bool) {
@@ -178,6 +193,71 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
 
     func setScenarioEnabled(_ enabled: Bool) {
         scenarioEnabled = enabled
+    }
+
+    func setCustomSleep(unitMinutes: Int, awakeMinutes: Int, remMinutes: Int, lightMinutes: Int, deepMinutes: Int) -> String? {
+        let allowedUnits = [1, 2, 5]
+        guard allowedUnits.contains(unitMinutes) else {
+            return "Unit length must be 1, 2, or 5 minutes."
+        }
+        let totalMinutes = awakeMinutes + remMinutes + lightMinutes + deepMinutes
+        guard totalMinutes > 0 else {
+            return "Total sleep minutes must be greater than 0."
+        }
+        guard totalMinutes % unitMinutes == 0 else {
+            return "Total minutes must be divisible by unit length."
+        }
+        let totalUnits = totalMinutes / unitMinutes
+        guard totalUnits <= 119 else {
+            return "Total units exceeds 119. Increase unit length or reduce minutes."
+        }
+
+        let stageUnits = (
+            awake: awakeMinutes / unitMinutes,
+            rem: remMinutes / unitMinutes,
+            light: lightMinutes / unitMinutes,
+            deep: deepMinutes / unitMinutes
+        )
+        let stages = makeSleepStagesFromDurations(
+            awakeUnits: stageUnits.awake,
+            remUnits: stageUnits.rem,
+            lightUnits: stageUnits.light,
+            deepUnits: stageUnits.deep
+        )
+        let endDate = deviceDate()
+        let recordDate = endDate.addingTimeInterval(-Double(totalMinutes * 60))
+
+        var records = historyRecords[0x53] ?? []
+        let recordId = nextSleepRecordId(records)
+        let record = sleepRecordPayload(
+            id: recordId,
+            date: recordDate,
+            unitLength: UInt8(unitMinutes),
+            totalUnits: UInt8(totalUnits),
+            stages: stages
+        )
+        records.append(record)
+        historyRecords[0x53] = records
+        sendSleepRecordNotification(record)
+        customSleepConfig = SleepConfig(
+            unitMinutes: unitMinutes,
+            awakeMinutes: awakeMinutes,
+            remMinutes: remMinutes,
+            lightMinutes: lightMinutes,
+            deepMinutes: deepMinutes
+        )
+        return nil
+    }
+
+    func resetCustomSleep() {
+        let days = max(1, historyRecords[0x51]?.count ?? 14)
+        buildScenarioHistory(days: days)
+        customSleepConfig = nil
+    }
+
+    func customSleepSummary() -> String {
+        guard let config = customSleepConfig else { return "sleep=default" }
+        return "sleep=custom unit=\(config.unitMinutes)m awake=\(config.awakeMinutes)m rem=\(config.remMinutes)m light=\(config.lightMinutes)m deep=\(config.deepMinutes)m total=\(config.totalMinutes)m"
     }
 
     func resetScenario(days: Int = 14) {
@@ -222,6 +302,17 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         }
         packets.append(Data([command, 0xFF]))
         return packets
+    }
+
+    private func appendTemperatureRecord(value: UInt16, date: Date) {
+        var records = historyRecords[0x62] ?? []
+        let record = temperatureRecordPayload(id: nextTemperatureRecordId, date: date, value: value)
+        records.append(record)
+        if records.count > 200 {
+            records.removeFirst(records.count - 200)
+        }
+        historyRecords[0x62] = records
+        nextTemperatureRecordId &+= 1
     }
 
     private func buildScenarioHistory(days: Int) {
@@ -360,6 +451,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             0x62: temperatureRecords,
             0x66: autoSpo2Records
         ]
+        nextTemperatureRecordId = UInt8(temperatureRecords.count % 256)
 
         if let latest = totalRecords.first {
             if latest.count >= 8 {
@@ -509,6 +601,56 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             }
         }
         return stages
+    }
+
+    private func makeSleepStagesFromDurations(awakeUnits: Int, remUnits: Int, lightUnits: Int, deepUnits: Int) -> [UInt8] {
+        var stages: [UInt8] = []
+        var awake = max(0, awakeUnits)
+        var rem = max(0, remUnits)
+        var light = max(0, lightUnits)
+        var deep = max(0, deepUnits)
+
+        let awakeStart = min(awake, max(1, awake / 3))
+        let awakeEnd = max(0, awake - awakeStart)
+        if awakeStart > 0 {
+            stages.append(contentsOf: Array(repeating: 1, count: awakeStart))
+        }
+
+        func appendStage(_ value: UInt8, remaining: inout Int, maxChunk: Int) {
+            guard remaining > 0 else { return }
+            let chunk = max(1, min(maxChunk, remaining))
+            stages.append(contentsOf: Array(repeating: value, count: chunk))
+            remaining -= chunk
+        }
+
+        while light + deep + rem > 0 {
+            appendStage(2, remaining: &light, maxChunk: 6)
+            appendStage(3, remaining: &deep, maxChunk: 5)
+            appendStage(5, remaining: &rem, maxChunk: 4)
+        }
+
+        if awakeEnd > 0 {
+            stages.append(contentsOf: Array(repeating: 1, count: awakeEnd))
+        }
+
+        let expected = awakeUnits + remUnits + lightUnits + deepUnits
+        if stages.count < expected {
+            stages.append(contentsOf: Array(repeating: 2, count: expected - stages.count))
+        } else if stages.count > expected {
+            stages = Array(stages.prefix(expected))
+        }
+
+        return stages
+    }
+
+    private func nextSleepRecordId(_ records: [[UInt8]]) -> UInt8 {
+        let maxId = records.compactMap { $0.first }.max() ?? 0
+        return maxId &+ 1
+    }
+
+    private func sendSleepRecordNotification(_ record: [UInt8]) {
+        enqueueNotification(Data([0x53] + record))
+        enqueueNotification(Data([0x53, 0xFF]))
     }
 
     private func makeHrSeries(base: Int, rng: inout SeededGenerator) -> [UInt8] {
@@ -1474,6 +1616,40 @@ final class CommandLineInterface: @unchecked Sendable {
             default:
                 print("Usage: scenario on|off|reset|status [days]")
             }
+        case "sleep":
+            guard parts.count >= 2 else {
+                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status")
+                return
+            }
+            switch parts[1].lowercased() {
+            case "set":
+                guard parts.count >= 7,
+                      let unit = Int(parts[2]),
+                      let awake = Int(parts[3]),
+                      let rem = Int(parts[4]),
+                      let light = Int(parts[5]),
+                      let deep = Int(parts[6]) else {
+                    print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min>")
+                    return
+                }
+                if let error = simulator.setCustomSleep(
+                    unitMinutes: unit,
+                    awakeMinutes: awake,
+                    remMinutes: rem,
+                    lightMinutes: light,
+                    deepMinutes: deep
+                ) {
+                    print(error)
+                } else {
+                    print(simulator.customSleepSummary())
+                }
+            case "reset":
+                simulator.resetCustomSleep()
+            case "status":
+                print(simulator.customSleepSummary())
+            default:
+                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status")
+            }
         case "name":
             guard parts.count >= 2 else {
                 print("Usage: name <device-name>")
@@ -1588,6 +1764,10 @@ Commands:
   scenario on|off          Enable or disable scenario playback
   scenario reset [days]    Rebuild scenario history (default 14 days)
   scenario status          Show scenario record counts
+  sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min>
+                           Override latest sleep record
+  sleep reset              Rebuild scenario history (clears override)
+  sleep status             Show custom sleep config
   name <device-name>       Set BLE advertised name
   advertise on|off         Toggle advertising
   battery <0-100>          Set battery percentage
