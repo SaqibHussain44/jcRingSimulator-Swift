@@ -1,5 +1,6 @@
 import Foundation
 import CoreBluetooth
+import Darwin
 
 private struct AutoSchedule {
     var mode: UInt8
@@ -10,6 +11,146 @@ private struct AutoSchedule {
     var weekMask: UInt8
     var intervalMinutes: UInt16
     var dataType: UInt8
+}
+
+enum SimulatorMode: String {
+    case legacy
+    case demo
+    case qa
+    case stress
+}
+
+enum SleepFrameMode: String {
+    case legacy
+    case android
+}
+
+private struct SimulatorConfig {
+    var mode: SimulatorMode
+    var deterministic: Bool
+    var realismEnabled: Bool
+    var bleInstability: Bool
+    var bleLossRate: Double
+    var bleMinLatencyMs: Int
+    var bleMaxLatencyMs: Int
+    var bleThrottleMs: Int
+    var clockDriftPpm: Double
+    var batteryDrainPerHour: Double
+    var batteryPpgDrainPerHour: Double
+    var batteryBleDrainPerHour: Double
+    var batteryHistoryDrain: Double
+    var ppgArtifactRate: Double
+    var ppgMissingSampleRate: Double
+    var maxHistoryRecords: Int
+    var maxSleepUnits: Int
+    var sleepFrameMode: SleepFrameMode
+    var glucoseEnabled: Bool
+    var menstrualEnabled: Bool
+    var moodEnabled: Bool
+
+    static func legacy() -> SimulatorConfig {
+        SimulatorConfig(
+            mode: .legacy,
+            deterministic: true,
+            realismEnabled: false,
+            bleInstability: false,
+            bleLossRate: 0.0,
+            bleMinLatencyMs: 0,
+            bleMaxLatencyMs: 0,
+            bleThrottleMs: 0,
+            clockDriftPpm: 0.0,
+            batteryDrainPerHour: 0.0,
+            batteryPpgDrainPerHour: 0.0,
+            batteryBleDrainPerHour: 0.0,
+            batteryHistoryDrain: 0.0,
+            ppgArtifactRate: 0.0,
+            ppgMissingSampleRate: 0.0,
+            maxHistoryRecords: 200,
+            maxSleepUnits: 119,
+            sleepFrameMode: .legacy,
+            glucoseEnabled: false,
+            menstrualEnabled: false,
+            moodEnabled: false
+        )
+    }
+
+    static func demo() -> SimulatorConfig {
+        SimulatorConfig(
+            mode: .demo,
+            deterministic: false,
+            realismEnabled: true,
+            bleInstability: true,
+            bleLossRate: 0.015,
+            bleMinLatencyMs: 40,
+            bleMaxLatencyMs: 180,
+            bleThrottleMs: 25,
+            clockDriftPpm: 20.0,
+            batteryDrainPerHour: 0.52,
+            batteryPpgDrainPerHour: 0.18,
+            batteryBleDrainPerHour: 0.08,
+            batteryHistoryDrain: 0.02,
+            ppgArtifactRate: 0.05,
+            ppgMissingSampleRate: 0.02,
+            maxHistoryRecords: 255,
+            maxSleepUnits: 119,
+            sleepFrameMode: .legacy,
+            glucoseEnabled: true,
+            menstrualEnabled: false,
+            moodEnabled: true
+        )
+    }
+
+    static func qa() -> SimulatorConfig {
+        SimulatorConfig(
+            mode: .qa,
+            deterministic: true,
+            realismEnabled: true,
+            bleInstability: false,
+            bleLossRate: 0.0,
+            bleMinLatencyMs: 20,
+            bleMaxLatencyMs: 70,
+            bleThrottleMs: 15,
+            clockDriftPpm: 8.0,
+            batteryDrainPerHour: 0.46,
+            batteryPpgDrainPerHour: 0.16,
+            batteryBleDrainPerHour: 0.06,
+            batteryHistoryDrain: 0.02,
+            ppgArtifactRate: 0.03,
+            ppgMissingSampleRate: 0.01,
+            maxHistoryRecords: 255,
+            maxSleepUnits: 119,
+            sleepFrameMode: .legacy,
+            glucoseEnabled: true,
+            menstrualEnabled: false,
+            moodEnabled: true
+        )
+    }
+
+    static func stress() -> SimulatorConfig {
+        SimulatorConfig(
+            mode: .stress,
+            deterministic: false,
+            realismEnabled: true,
+            bleInstability: true,
+            bleLossRate: 0.1,
+            bleMinLatencyMs: 200,
+            bleMaxLatencyMs: 650,
+            bleThrottleMs: 120,
+            clockDriftPpm: 40.0,
+            batteryDrainPerHour: 1.1,
+            batteryPpgDrainPerHour: 0.35,
+            batteryBleDrainPerHour: 0.2,
+            batteryHistoryDrain: 0.06,
+            ppgArtifactRate: 0.15,
+            ppgMissingSampleRate: 0.08,
+            maxHistoryRecords: 255,
+            maxSleepUnits: 119,
+            sleepFrameMode: .legacy,
+            glucoseEnabled: true,
+            menstrualEnabled: true,
+            moodEnabled: true
+        )
+    }
 }
 
 private struct RingState {
@@ -79,6 +220,13 @@ private struct SleepConfig {
     }
 }
 
+private struct HrvSample {
+    let hrvValue: UInt8
+    let stress: UInt8
+    let systolic: UInt8
+    let diastolic: UInt8
+}
+
 final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     private let serviceUUID = CBUUID(string: "FFF0")
     private let writeUUID = CBUUID(string: "FFF6")
@@ -106,13 +254,31 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     private var scenarioEnabled = false
     private var scenarioTick = 0
     private var customSleepConfig: SleepConfig?
-    private var nextTemperatureRecordId: UInt8 = 0
+    private var config = SimulatorConfig.demo()
+    private var rng = SeededGenerator(seed: 0x2301)
+    private let rngLock = NSLock()
+    private let notifyQueue = DispatchQueue(label: "ringsim.notify")
+    private var lastNotifyAt = Date.distantPast
+    private var lastSensorUpdate = Date()
+    private var clockDriftSeconds: TimeInterval = 0
+    private var batteryLevelExact: Double = 80.0
+    private var bleTrafficScore: Double = 0
+    private var motionLevel: Double = 0
+    private var glucoseMgdl: Double = 95.0
+    private var moodIndex: Int = 3
+    private var lastMoodUpdate = Date()
+    private var menstrualCycleDay: Int = 0
+    private var menstrualCycleOffset: Int = 0
+    private var historyIdCounters: [UInt8: Int] = [:]
 
     override init() {
         super.init()
         peripheralManager = CBPeripheralManager(delegate: self, queue: nil, options: [
             CBPeripheralManagerOptionShowPowerAlertKey: true
         ])
+        batteryLevelExact = Double(state.batteryLevel)
+        reseedRandom()
+        menstrualCycleOffset = randomInt(0...27)
         seedAutoSchedules()
         setupRealtimeTimer()
         setupMeasurementTimer()
@@ -150,6 +316,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
 
     func updateBattery(_ level: UInt8) {
         state.batteryLevel = level
+        batteryLevelExact = Double(level)
     }
 
     func updateSteps(_ count: UInt32) {
@@ -188,11 +355,81 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     func statusText() -> String {
         let time = deviceDate()
         let scenarioStatus = scenarioEnabled ? "on" : "off"
-        return "name=\(state.deviceName) battery=\(state.batteryLevel) steps=\(state.stepCount) hr=\(state.currentHeartRate) spo2=\(state.currentSpo2) temp=\(Double(state.temperatureTenthC) / 10) subscribed=\(subscribedCentrals.count) time=\(time) ppg=\(state.ppgStreaming) scenario=\(scenarioStatus)"
+        let glucoseText = config.glucoseEnabled ? String(format: "%.1f", glucoseMgdl) : "off"
+        let moodText = config.moodEnabled ? "\(moodIndex)" : "off"
+        let menstrualText = config.menstrualEnabled ? "\(menstrualCycleDay)" : "off"
+        let driftText = String(format: "%.2fs", clockDriftSeconds)
+        return "name=\(state.deviceName) battery=\(state.batteryLevel) steps=\(state.stepCount) hr=\(state.currentHeartRate) spo2=\(state.currentSpo2) temp=\(Double(state.temperatureTenthC) / 10) subscribed=\(subscribedCentrals.count) time=\(time) ppg=\(state.ppgStreaming) scenario=\(scenarioStatus) mode=\(config.mode.rawValue) drift=\(driftText) glucose=\(glucoseText) mood=\(moodText) cycleDay=\(menstrualText)"
     }
 
     func setScenarioEnabled(_ enabled: Bool) {
         scenarioEnabled = enabled
+    }
+
+    func setMode(_ mode: SimulatorMode) {
+        switch mode {
+        case .legacy:
+            config = SimulatorConfig.legacy()
+        case .demo:
+            config = SimulatorConfig.demo()
+        case .qa:
+            config = SimulatorConfig.qa()
+        case .stress:
+            config = SimulatorConfig.stress()
+        }
+        reseedRandom()
+        menstrualCycleOffset = randomInt(0...27)
+        log("Mode set to \(mode.rawValue)")
+    }
+
+    func setRealismEnabled(_ enabled: Bool) {
+        config.realismEnabled = enabled
+        log("Realism \(enabled ? "enabled" : "disabled")")
+    }
+
+    func setBleInstability(_ enabled: Bool) {
+        config.bleInstability = enabled
+        log("BLE instability \(enabled ? "enabled" : "disabled")")
+    }
+
+    func setBleLossRate(_ value: Double) {
+        config.bleLossRate = max(0, min(1, value))
+    }
+
+    func setBleLatency(minMs: Int, maxMs: Int) {
+        config.bleMinLatencyMs = max(0, minMs)
+        config.bleMaxLatencyMs = max(config.bleMinLatencyMs, maxMs)
+    }
+
+    func setBleThrottle(ms: Int) {
+        config.bleThrottleMs = max(0, ms)
+    }
+
+    func setClockDriftPpm(_ ppm: Double) {
+        config.clockDriftPpm = ppm
+    }
+
+    func setGlucoseEnabled(_ enabled: Bool) {
+        config.glucoseEnabled = enabled
+    }
+
+    func setMenstrualEnabled(_ enabled: Bool) {
+        config.menstrualEnabled = enabled
+    }
+
+    func setMoodEnabled(_ enabled: Bool) {
+        config.moodEnabled = enabled
+    }
+
+    func setSleepFrameMode(_ mode: SleepFrameMode) {
+        config.sleepFrameMode = mode
+        log("Sleep framing set to \(mode.rawValue)")
+    }
+
+    func configSummary() -> String {
+        let ble = "instability=\(config.bleInstability) loss=\(String(format: "%.2f", config.bleLossRate)) latency=\(config.bleMinLatencyMs)-\(config.bleMaxLatencyMs)ms throttle=\(config.bleThrottleMs)ms"
+        let battery = "base=\(String(format: "%.2f", config.batteryDrainPerHour))%/h ppg=\(String(format: "%.2f", config.batteryPpgDrainPerHour))%/h ble=\(String(format: "%.2f", config.batteryBleDrainPerHour))%/h history=\(String(format: "%.2f", config.batteryHistoryDrain))%"
+        return "mode=\(config.mode.rawValue) realism=\(config.realismEnabled) deterministic=\(config.deterministic) sleepFrame=\(config.sleepFrameMode.rawValue) ble{\(ble)} drift=\(config.clockDriftPpm)ppm battery{\(battery)} glucose=\(config.glucoseEnabled) menstrual=\(config.menstrualEnabled) mood=\(config.moodEnabled)"
     }
 
     func setCustomSleep(unitMinutes: Int, awakeMinutes: Int, remMinutes: Int, lightMinutes: Int, deepMinutes: Int) -> String? {
@@ -207,11 +444,6 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         guard totalMinutes % unitMinutes == 0 else {
             return "Total minutes must be divisible by unit length."
         }
-        let totalUnits = totalMinutes / unitMinutes
-        guard totalUnits <= 119 else {
-            return "Total units exceeds 119. Increase unit length or reduce minutes."
-        }
-
         let stageUnits = (
             awake: awakeMinutes / unitMinutes,
             rem: remMinutes / unitMinutes,
@@ -226,19 +458,16 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         )
         let endDate = deviceDate()
         let recordDate = endDate.addingTimeInterval(-Double(totalMinutes * 60))
-
-        var records = historyRecords[0x53] ?? []
-        let recordId = nextSleepRecordId(records)
-        let record = sleepRecordPayload(
-            id: recordId,
-            date: recordDate,
-            unitLength: UInt8(unitMinutes),
-            totalUnits: UInt8(totalUnits),
+        let records = sleepRecordPayloads(
+            startDate: recordDate,
+            unitMinutes: unitMinutes,
             stages: stages
         )
-        records.append(record)
-        historyRecords[0x53] = records
-        sendSleepRecordNotification(record)
+        for (index, record) in records.enumerated() {
+            appendHistoryRecord(command: 0x53, record: record)
+            sendSleepRecordNotification(record, isFinal: index == records.count - 1)
+        }
+        drainBatteryForHistoryWrites(records: records.count)
         customSleepConfig = SleepConfig(
             unitMinutes: unitMinutes,
             awakeMinutes: awakeMinutes,
@@ -256,8 +485,50 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     }
 
     func customSleepSummary() -> String {
-        guard let config = customSleepConfig else { return "sleep=default" }
-        return "sleep=custom unit=\(config.unitMinutes)m awake=\(config.awakeMinutes)m rem=\(config.remMinutes)m light=\(config.lightMinutes)m deep=\(config.deepMinutes)m total=\(config.totalMinutes)m"
+        if let config = customSleepConfig {
+            return "sleep=custom unit=\(config.unitMinutes)m awake=\(config.awakeMinutes)m rem=\(config.remMinutes)m light=\(config.lightMinutes)m deep=\(config.deepMinutes)m total=\(config.totalMinutes)m"
+        }
+        return defaultSleepSummary()
+    }
+
+    private func defaultSleepSummary() -> String {
+        guard let records = historyRecords[0x53], !records.isEmpty else {
+            return "sleep=default (no records)"
+        }
+        let record = records.max { (lhs, rhs) in
+            (lhs.first ?? 0) < (rhs.first ?? 0)
+        } ?? records[0]
+        guard record.count > 9 else {
+            return "sleep=default (invalid record)"
+        }
+        let totalUnits = Int(record[8])
+        let unitMinutes = Int(record[9])
+        let stageEnd = min(record.count, 10 + totalUnits)
+        let stages = stageEnd > 10 ? record[10..<stageEnd] : []
+        var awakeUnits = 0
+        var remUnits = 0
+        var lightUnits = 0
+        var deepUnits = 0
+        for stage in stages {
+            switch stage {
+            case 1:
+                awakeUnits += 1
+            case 2:
+                lightUnits += 1
+            case 3:
+                deepUnits += 1
+            case 5:
+                remUnits += 1
+            default:
+                break
+            }
+        }
+        let awakeMinutes = awakeUnits * unitMinutes
+        let remMinutes = remUnits * unitMinutes
+        let lightMinutes = lightUnits * unitMinutes
+        let deepMinutes = deepUnits * unitMinutes
+        let totalMinutes = totalUnits * unitMinutes
+        return "sleep=default unit=\(unitMinutes)m awake=\(awakeMinutes)m rem=\(remMinutes)m light=\(lightMinutes)m deep=\(deepMinutes)m total=\(totalMinutes)m"
     }
 
     func resetScenario(days: Int = 14) {
@@ -271,30 +542,40 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         return "scenario=\(scenarioEnabled ? "on" : "off") records{\(parts)}"
     }
 
-    private func advanceScenario() {
+    private func advanceScenario(elapsed: TimeInterval) {
         scenarioTick &+= 1
-        let phase = Double(scenarioTick % 300) / 300.0 * Double.pi * 2
-        let hr = Int(72 + 10 * sin(phase))
-        let spo2 = 96 + (scenarioTick % 3)
-        let temp = 365 + Int(5 * sin(phase + 1.2))
-        let steps = UInt32(3 + (scenarioTick % 6))
+        if !config.realismEnabled {
+            let phase = Double(scenarioTick % 300) / 300.0 * Double.pi * 2
+            let hr = Int(72 + 10 * sin(phase))
+            let spo2 = 96 + (scenarioTick % 3)
+            let temp = 365 + Int(5 * sin(phase + 1.2))
+            let steps = UInt32(3 + (scenarioTick % 6))
 
-        state.currentHeartRate = UInt8(max(55, min(120, hr)))
-        state.currentSpo2 = UInt8(max(90, min(99, spo2)))
-        state.temperatureTenthC = UInt16(max(340, min(380, temp)))
-        state.stepCount &+= steps
+            state.currentHeartRate = UInt8(max(55, min(120, hr)))
+            state.currentSpo2 = UInt8(max(90, min(99, spo2)))
+            state.temperatureTenthC = UInt16(max(340, min(380, temp)))
+            state.stepCount &+= steps
 
-        if scenarioTick % 600 == 0, state.batteryLevel > 10 {
-            state.batteryLevel &-= 1
+            if scenarioTick % 600 == 0, state.batteryLevel > 10 {
+                state.batteryLevel &-= 1
+                batteryLevelExact = Double(state.batteryLevel)
+            }
+            return
         }
+
+        updateRealtimeMetrics(elapsed: elapsed, scenario: true, includeSteps: true)
     }
 
     private func historyPackets(command: UInt8, mode: UInt8) -> [Data] {
+        if command == 0x53 {
+            return sleepHistoryPackets(mode: mode)
+        }
         guard let records = historyRecords[command], !records.isEmpty else {
             return [Data([command, 0xFF])]
         }
         if mode == 0x99 {
             historyRecords[command] = []
+            historyIdCounters[command] = 0
             return [makePacket(command: command, payload: [])]
         }
         var packets: [Data] = records.map { record in
@@ -304,19 +585,84 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         return packets
     }
 
-    private func appendTemperatureRecord(value: UInt16, date: Date) {
-        var records = historyRecords[0x62] ?? []
-        let record = temperatureRecordPayload(id: nextTemperatureRecordId, date: date, value: value)
-        records.append(record)
-        if records.count > 200 {
-            records.removeFirst(records.count - 200)
+    private func sleepHistoryPackets(mode: UInt8) -> [Data] {
+        let command: UInt8 = 0x53
+        guard let records = historyRecords[command], !records.isEmpty else {
+            return [Data([command, 0xFF])]
         }
-        historyRecords[0x62] = records
-        nextTemperatureRecordId &+= 1
+        if mode == 0x99 {
+            historyRecords[command] = []
+            historyIdCounters[command] = 0
+            return [makePacket(command: command, payload: [])]
+        }
+        let packets = sleepPackets(from: records, includeTerminator: true)
+        return packets.isEmpty ? [Data([command, 0xFF])] : packets
+    }
+
+    private func nextHistoryId(for command: UInt8) -> UInt8 {
+        let next = historyIdCounters[command] ?? 0
+        if next > 255 {
+            log("History id wrapped for 0x\(String(format: "%02X", command)). Resetting history buffer.")
+            historyIdCounters[command] = 0
+            historyRecords[command] = []
+            return 0
+        }
+        historyIdCounters[command] = next + 1
+        return UInt8(next)
+    }
+
+    private func appendHistoryRecord(command: UInt8, record: [UInt8]) {
+        var records = historyRecords[command] ?? []
+        records.append(record)
+        let limit = maxHistoryRecords(for: command)
+        if records.count > limit {
+            let overflow = records.count - limit
+            records.removeFirst(overflow)
+            log("History 0x\(String(format: "%02X", command)) trimmed by \(overflow) record(s)")
+        }
+        historyRecords[command] = records
+    }
+
+    private func trimHistoryToLimit() {
+        for (command, records) in historyRecords {
+            let limit = maxHistoryRecords(for: command)
+            guard records.count > limit else { continue }
+            let overflow = records.count - limit
+            historyRecords[command] = Array(records.dropFirst(overflow))
+            log("History 0x\(String(format: "%02X", command)) trimmed by \(overflow) record(s)")
+        }
+    }
+
+    private func maxHistoryRecords(for command: UInt8) -> Int {
+        return config.maxHistoryRecords
+    }
+
+    private func seedHistoryCountersFromRecords() {
+        historyIdCounters = [:]
+        for (command, records) in historyRecords {
+            let maxId = records.compactMap { $0.first }.max()
+            if let maxId {
+                historyIdCounters[command] = Int(maxId) + 1
+            } else {
+                historyIdCounters[command] = 0
+            }
+        }
+    }
+
+    private func appendTemperatureRecord(value: UInt16, date: Date) {
+        let record = temperatureRecordPayload(id: nextHistoryId(for: 0x62), date: date, value: value)
+        appendHistoryRecord(command: 0x62, record: record)
+        drainBatteryForHistoryWrites(records: 1)
     }
 
     private func buildScenarioHistory(days: Int) {
-        var rng = SeededGenerator(seed: 0x2301)
+        historyRecords = [:]
+        historyIdCounters = [:]
+        reseedRandom()
+        if config.realismEnabled {
+            buildRealisticScenarioHistory(days: days)
+            return
+        }
         var totalRecords: [[UInt8]] = []
         var detailRecords: [[UInt8]] = []
         var sleepRecords: [[UInt8]] = []
@@ -339,7 +685,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
 
         for day in 0..<days {
             let date = sampleDate(daysAgo: day, hour: 12, minute: 0, second: 0)
-            let stepBase = 5200 + Int(day) * 240 + randomInt(0...600, rng: &rng)
+            let stepBase = 5200 + Int(day) * 240 + randomInt(0...600)
             let steps = UInt32(max(1200, stepBase))
             let exerciseMinutes = UInt32(18 + (day % 5) * 6)
             let exerciseSeconds = exerciseMinutes * 60
@@ -363,14 +709,14 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             let detailTimes = [7, 12, 19]
             for hour in detailTimes {
                 let detailDate = sampleDate(daysAgo: day, hour: hour, minute: 30, second: 0)
-                let segmentBase = 10 + randomInt(-2...8, rng: &rng)
-                let segments = makeStepSegments(base: segmentBase, rng: &rng)
+                let segmentBase = 10 + randomInt(-2...8)
+                let segments = makeStepSegments(base: segmentBase)
                 detailRecords.append(detailActivityRecordPayload(id: detailId, date: detailDate, segments: segments))
                 detailId &+= 1
             }
 
             let sleepStart = sampleDate(daysAgo: day + 1, hour: 23, minute: 10, second: 0)
-            let sleepStages = makeSleepStages(length: 119, rng: &rng)
+            let sleepStages = makeSleepStages(length: 119)
             let sleepPatternIndex = day % 5
             let sleepTotalUnits: UInt8 = [10, 120, 120, 61, 120][sleepPatternIndex]
             let sleepUnitLength: UInt8 = [2, 2, 5, 1, 5][sleepPatternIndex]
@@ -386,24 +732,24 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             let hrTimes = [6, 9, 12, 15, 18, 21]
             for hour in hrTimes {
                 let hrDate = sampleDate(daysAgo: day, hour: hour, minute: 20, second: 0)
-                let base = 65 + randomInt(-4...12, rng: &rng)
-                let values = makeHrSeries(base: base, rng: &rng)
+                let base = 65 + randomInt(-4...12)
+                let values = makeHrSeries(base: base)
                 hrRecords.append(continuousHrRecordPayload(id: hrId, date: hrDate, values: values))
                 hrId &+= 1
             }
 
             let singleHrDate = sampleDate(daysAgo: day, hour: 6, minute: 50, second: 0)
-            let singleHr = UInt8(max(55, min(100, 70 + randomInt(-5...10, rng: &rng))))
+            let singleHr = UInt8(max(55, min(100, 70 + randomInt(-5...10))))
             singleHrRecords.append(singleHrRecordPayload(id: singleHrId, date: singleHrDate, value: singleHr))
             singleHrId &+= 1
 
             let hrvDate = sampleDate(daysAgo: day + 1, hour: 22, minute: 45, second: 0)
-            let hrv = UInt8(max(35, min(80, 55 + randomInt(-8...10, rng: &rng))))
-            let vascular = UInt8(max(10, min(30, 18 + randomInt(-5...6, rng: &rng))))
-            let hr = UInt8(max(55, min(95, 72 + randomInt(-6...8, rng: &rng))))
-            let stress = UInt8(max(8, min(30, 15 + randomInt(-4...8, rng: &rng))))
-            let systolic = UInt8(max(100, min(130, 120 + randomInt(-6...6, rng: &rng))))
-            let diastolic = UInt8(max(60, min(90, 80 + randomInt(-6...6, rng: &rng))))
+            let hrv = UInt8(max(35, min(80, 55 + randomInt(-8...10))))
+            let vascular = UInt8(max(10, min(30, 18 + randomInt(-5...6))))
+            let hr = UInt8(max(55, min(95, 72 + randomInt(-6...8))))
+            let stress = UInt8(max(8, min(30, 15 + randomInt(-4...8))))
+            let systolic = UInt8(max(100, min(130, 120 + randomInt(-6...6))))
+            let diastolic = UInt8(max(60, min(90, 80 + randomInt(-6...6))))
             hrvRecords.append(hrvRecordPayload(
                 id: hrvId,
                 date: hrvDate,
@@ -417,7 +763,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             hrvId &+= 1
 
             let spo2Date = sampleDate(daysAgo: day, hour: 8, minute: 15, second: 0)
-            let spo2 = UInt8(max(94, min(99, 97 + randomInt(-2...2, rng: &rng))))
+            let spo2 = UInt8(max(94, min(99, 97 + randomInt(-2...2))))
             autoSpo2Records.append(spo2RecordPayload(id: autoSpo2Id, date: spo2Date, value: spo2))
             autoSpo2Id &+= 1
 
@@ -432,7 +778,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
                     let hour = slot / 2
                     let minute = slot % 2 == 0 ? 0 : 30
                     let tempDate = sampleDate(daysAgo: day, hour: hour, minute: minute, second: 59)
-                    let tempBase = 360 + randomInt(-10...15, rng: &rng)
+                    let tempBase = 360 + randomInt(-10...15)
                     let temp = UInt16(max(330, min(380, tempBase)))
                     temperatureRecords.append(temperatureRecordPayload(id: tempId, date: tempDate, value: temp))
                     tempId &+= 1
@@ -451,7 +797,8 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             0x62: temperatureRecords,
             0x66: autoSpo2Records
         ]
-        nextTemperatureRecordId = UInt8(temperatureRecords.count % 256)
+        trimHistoryToLimit()
+        seedHistoryCountersFromRecords()
 
         if let latest = totalRecords.first {
             if latest.count >= 8 {
@@ -461,6 +808,150 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
                     | (UInt32(latest[7]) << 24)
                 state.stepCount = steps
             }
+        }
+    }
+
+    private func buildRealisticScenarioHistory(days: Int) {
+        historyRecords = [:]
+        historyIdCounters = [:]
+        let calendar = Calendar.current
+
+        for day in 0..<days {
+            let date = sampleDate(daysAgo: day, hour: 12, minute: 0, second: 0)
+            let weekday = calendar.component(.weekday, from: date)
+            let weekendBoost = (weekday == 1 || weekday == 7) ? 400 : 0
+            let activityLevel = clamp(randomDouble(0.45...0.9), min: 0.35, max: 1.0)
+            let stepsMean = 5200.0 + activityLevel * 5200.0 + Double(weekendBoost)
+            let steps = UInt32(clamp(Int(randomNormal(mean: stepsMean, stdDev: 650)), min: 1200, max: 20000))
+            let activeMinutes = UInt32(max(12, Int(Double(steps) / 240.0)))
+            let exerciseSeconds = activeMinutes * 60
+            let distance = UInt32(Double(steps) * Double(state.stepLengthCm) / 100000.0 * 100)
+            let calories = UInt32(Double(steps) * 0.038 * 100)
+            let goal = UInt16(min(state.stepGoal, 65535))
+            let totalRecord = totalActivityRecordPayload(
+                id: nextHistoryId(for: 0x51),
+                date: date,
+                steps: steps,
+                exerciseSeconds: exerciseSeconds,
+                distance: distance,
+                calories: calories,
+                goal: goal,
+                activeMinutes: activeMinutes
+            )
+            appendHistoryRecord(command: 0x51, record: totalRecord)
+
+            let detailTimes = [7, 12, 19]
+            for hour in detailTimes {
+                let detailDate = sampleDate(daysAgo: day, hour: hour, minute: 30, second: 0)
+                let segmentBase = Int(6 + activityLevel * 18 + Double(randomInt(-3...4)))
+                let segments = makeStepSegments(base: segmentBase)
+                let detailRecord = detailActivityRecordPayload(
+                    id: nextHistoryId(for: 0x52),
+                    date: detailDate,
+                    segments: segments
+                )
+                appendHistoryRecord(command: 0x52, record: detailRecord)
+            }
+
+            let sleepStartHour = 22 + randomInt(0...2)
+            let sleepStartMinute = randomInt(0...50)
+            let sleepStart = sampleDate(daysAgo: day + 1, hour: sleepStartHour, minute: sleepStartMinute, second: 0)
+            var totalSleepMinutes = Int(randomNormal(mean: 450, stdDev: 70))
+            if weekendBoost > 0 {
+                totalSleepMinutes += 40
+            }
+            totalSleepMinutes = clamp(totalSleepMinutes, min: 330, max: 640)
+            var unitMinutes = totalSleepMinutes > 520 ? 5 : 2
+            var totalUnits = Int(round(Double(totalSleepMinutes) / Double(unitMinutes)))
+            if totalUnits < 30 {
+                totalUnits = 30
+            }
+            if totalUnits > config.maxSleepUnits && unitMinutes < 5 {
+                unitMinutes = 5
+                totalUnits = Int(round(Double(totalSleepMinutes) / Double(unitMinutes)))
+            }
+            let stageUnits = allocateSleepUnits(totalUnits: totalUnits)
+            let stages = makeSleepStagesFromDurations(
+                awakeUnits: stageUnits.awake,
+                remUnits: stageUnits.rem,
+                lightUnits: stageUnits.light,
+                deepUnits: stageUnits.deep
+            )
+            let sleepRecords = sleepRecordPayloads(
+                startDate: sleepStart,
+                unitMinutes: unitMinutes,
+                stages: stages
+            )
+            for record in sleepRecords {
+                appendHistoryRecord(command: 0x53, record: record)
+            }
+
+            let hrTimes = [6, 9, 12, 15, 18, 21]
+            for hour in hrTimes {
+                let hrDate = sampleDate(daysAgo: day, hour: hour, minute: 20, second: 0)
+                let hourIntensity = activityIntensity(for: hrDate, scenario: true)
+                let base = Int(58 + hourIntensity * 30 + randomNormal(mean: 0, stdDev: 3))
+                let values = makeHrSeries(base: base)
+                let hrRecord = continuousHrRecordPayload(id: nextHistoryId(for: 0x54), date: hrDate, values: values)
+                appendHistoryRecord(command: 0x54, record: hrRecord)
+            }
+
+            let restingHr = Int(60 + randomNormal(mean: 0, stdDev: 4))
+            let singleHrDate = sampleDate(daysAgo: day, hour: 6, minute: 50, second: 0)
+            let singleHr = UInt8(clamp(restingHr, min: 50, max: 105))
+            let singleRecord = singleHrRecordPayload(id: nextHistoryId(for: 0x55), date: singleHrDate, value: singleHr)
+            appendHistoryRecord(command: 0x55, record: singleRecord)
+
+            let sleepQuality = clamp(Double(totalSleepMinutes) / 480.0, min: 0.6, max: 1.2)
+            let variability = clamp(0.035 + sleepQuality * 0.02 - activityLevel * 0.01, min: 0.02, max: 0.08)
+            let hrvSample = generateHrvSample(heartRate: Double(restingHr), variability: variability, motion: activityLevel * 0.3)
+            let vascular = UInt8(clamp(Int(18 + (60 - Int(hrvSample.hrvValue)) / 5 + randomInt(-3...3)), min: 10, max: 30))
+            let hrvDate = sampleDate(daysAgo: day + 1, hour: 22, minute: 45, second: 0)
+            let hrvRecord = hrvRecordPayload(
+                id: nextHistoryId(for: 0x56),
+                date: hrvDate,
+                hrv: hrvSample.hrvValue,
+                vascular: vascular,
+                heartRate: UInt8(clamp(restingHr, min: 50, max: 105)),
+                stress: hrvSample.stress,
+                systolic: hrvSample.systolic,
+                diastolic: hrvSample.diastolic
+            )
+            appendHistoryRecord(command: 0x56, record: hrvRecord)
+
+            let spo2Date = sampleDate(daysAgo: day, hour: 8, minute: 15, second: 0)
+            let spo2Base = 97.0 - activityLevel * 0.6 + (sleepQuality < 0.8 ? -0.6 : 0)
+            let spo2 = UInt8(clamp(Int((spo2Base + randomNormal(mean: 0, stdDev: 0.6)).rounded()), min: 92, max: 99))
+            let autoSpo2 = spo2RecordPayload(id: nextHistoryId(for: 0x66), date: spo2Date, value: spo2)
+            appendHistoryRecord(command: 0x66, record: autoSpo2)
+
+            if day == 0 {
+                let manualDate = sampleDate(daysAgo: day, hour: 9, minute: 5, second: 0)
+                let manualRecord = spo2RecordPayload(id: nextHistoryId(for: 0x60), date: manualDate, value: spo2)
+                appendHistoryRecord(command: 0x60, record: manualRecord)
+            }
+
+            if day < min(days, 10) {
+                for slot in 0..<24 {
+                    let hour = slot
+                    let minute = 0
+                    let tempDate = sampleDate(daysAgo: day, hour: hour, minute: minute, second: 59)
+                    let tempC = diurnalTemperature(for: tempDate) + randomNormal(mean: 0, stdDev: 0.08)
+                    let tempValue = UInt16(clamp(Int((tempC * 10).rounded()), min: 330, max: 385))
+                    let tempRecord = temperatureRecordPayload(id: nextHistoryId(for: 0x62), date: tempDate, value: tempValue)
+                    appendHistoryRecord(command: 0x62, record: tempRecord)
+                }
+            }
+        }
+
+        trimHistoryToLimit()
+        seedHistoryCountersFromRecords()
+        if let latest = historyRecords[0x51]?.first, latest.count >= 8 {
+            let steps = UInt32(latest[4])
+                | (UInt32(latest[5]) << 8)
+                | (UInt32(latest[6]) << 16)
+                | (UInt32(latest[7]) << 24)
+            state.stepCount = steps
         }
     }
 
@@ -523,6 +1014,30 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         return payload
     }
 
+    private func sleepRecordPayloads(startDate: Date, unitMinutes: Int, stages: [UInt8]) -> [[UInt8]] {
+        guard unitMinutes > 0 else { return [] }
+        let maxUnits = max(1, config.maxSleepUnits)
+        var records: [[UInt8]] = []
+        var index = 0
+        var recordDate = startDate
+
+        while index < stages.count {
+            let chunk = min(maxUnits, stages.count - index)
+            let chunkStages = Array(stages[index..<(index + chunk)])
+            let record = sleepRecordPayload(
+                id: nextHistoryId(for: 0x53),
+                date: recordDate,
+                unitLength: UInt8(unitMinutes),
+                totalUnits: UInt8(chunk),
+                stages: chunkStages
+            )
+            records.append(record)
+            recordDate = recordDate.addingTimeInterval(TimeInterval(chunk * unitMinutes * 60))
+            index += chunk
+        }
+        return records
+    }
+
     private func continuousHrRecordPayload(id: UInt8, date: Date, values: [UInt8]) -> [UInt8] {
         let padded = Array(values.prefix(15)) + Array(repeating: values.last ?? 70, count: max(0, 15 - values.count))
         var payload: [UInt8] = [id, 0x00]
@@ -568,16 +1083,16 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         return payload
     }
 
-    private func makeStepSegments(base: Int, rng: inout SeededGenerator) -> [UInt8] {
+    private func makeStepSegments(base: Int) -> [UInt8] {
         (0..<10).map { index in
-            let burst = index % 3 == 0 ? randomInt(2...6, rng: &rng) : 0
-            let noise = randomInt(-3...4, rng: &rng)
+            let burst = index % 3 == 0 ? randomInt(2...6) : 0
+            let noise = randomInt(-3...4)
             let value = max(0, base + burst + noise)
             return UInt8(min(60, value))
         }
     }
 
-    private func makeSleepStages(length: Int, rng: inout SeededGenerator) -> [UInt8] {
+    private func makeSleepStages(length: Int) -> [UInt8] {
         guard length > 0 else { return [] }
         var stages: [UInt8] = []
         for i in 0..<length {
@@ -594,7 +1109,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
             } else {
                 stage = 2
             }
-            if randomInt(0...40, rng: &rng) == 0 {
+            if randomInt(0...40) == 0 {
                 stages.append(1)
             } else {
                 stages.append(stage)
@@ -605,7 +1120,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
 
     private func makeSleepStagesFromDurations(awakeUnits: Int, remUnits: Int, lightUnits: Int, deepUnits: Int) -> [UInt8] {
         var stages: [UInt8] = []
-        var awake = max(0, awakeUnits)
+        let awake = max(0, awakeUnits)
         var rem = max(0, remUnits)
         var light = max(0, lightUnits)
         var deep = max(0, deepUnits)
@@ -643,27 +1158,141 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         return stages
     }
 
-    private func nextSleepRecordId(_ records: [[UInt8]]) -> UInt8 {
-        let maxId = records.compactMap { $0.first }.max() ?? 0
-        return maxId &+ 1
+    private func allocateSleepUnits(totalUnits: Int) -> (awake: Int, rem: Int, light: Int, deep: Int) {
+        let clampedUnits = max(1, totalUnits)
+        let awakePct = randomDouble(0.05...0.12)
+        let remPct = randomDouble(0.18...0.26)
+        let deepPct = randomDouble(0.12...0.22)
+
+        var awake = max(1, Int(Double(clampedUnits) * awakePct))
+        let rem = max(1, Int(Double(clampedUnits) * remPct))
+        var deep = max(1, Int(Double(clampedUnits) * deepPct))
+        var light = clampedUnits - awake - rem - deep
+
+        if light < 0 {
+            let deficit = -light
+            let reduceAwake = min(deficit, max(0, awake - 1))
+            awake -= reduceAwake
+            let remaining = deficit - reduceAwake
+            let reduceDeep = min(remaining, max(0, deep - 1))
+            deep -= reduceDeep
+            light = clampedUnits - awake - rem - deep
+        }
+        if light < 0 {
+            light = 0
+        }
+        return (awake: awake, rem: rem, light: light, deep: deep)
     }
 
-    private func sendSleepRecordNotification(_ record: [UInt8]) {
-        enqueueNotification(Data([0x53] + record))
-        enqueueNotification(Data([0x53, 0xFF]))
+    private func sendSleepRecordNotification(_ record: [UInt8], isFinal: Bool) {
+        if let packet = sleepRecordPacket(record) {
+            enqueueNotification(packet)
+        }
+        if isFinal {
+            enqueueNotification(Data([0x53, 0xFF]))
+        }
     }
 
-    private func makeHrSeries(base: Int, rng: inout SeededGenerator) -> [UInt8] {
+    private func sleepPackets(from records: [[UInt8]], includeTerminator: Bool) -> [Data] {
+        var packets: [Data] = []
+        for record in records {
+            if let packet = sleepRecordPacket(record) {
+                packets.append(packet)
+            }
+        }
+        if includeTerminator {
+            packets.append(Data([0x53, 0xFF]))
+        }
+        return packets
+    }
+
+    private func sleepRecordPacket(_ record: [UInt8]) -> Data? {
+        switch config.sleepFrameMode {
+        case .legacy:
+            return Data([0x53] + record)
+        case .android:
+            guard let payload = sleepRecordPayloadAndroid(from: record) else { return nil }
+            return Data([0x53] + payload)
+        }
+    }
+
+    private func sleepRecordPayloadAndroid(from record: [UInt8]) -> [UInt8]? {
+        guard record.count >= 10 else { return nil }
+        let id = record[0]
+        let dateBytes = Array(record[2..<min(record.count, 8)])
+        if dateBytes.count != 6 {
+            return nil
+        }
+        let totalUnits = min(record[8], UInt8(120))
+        let stageStart = min(record.count, 10)
+        let stageValues = stageStart < record.count ? Array(record[stageStart...]) : []
+        var paddedStages = Array(stageValues.prefix(120))
+        if paddedStages.count < 120 {
+            paddedStages.append(contentsOf: Array(repeating: 0, count: 120 - paddedStages.count))
+        }
+        var payload: [UInt8] = [id, 0x00]
+        payload.append(contentsOf: dateBytes)
+        payload.append(totalUnits)
+        payload.append(contentsOf: paddedStages)
+        return payload
+    }
+
+    private func makeHrSeries(base: Int) -> [UInt8] {
         (0..<15).map { idx in
             let wave = Int(4 * sin(Double(idx) / 14.0 * Double.pi * 2))
-            let noise = randomInt(-2...3, rng: &rng)
+            let noise = randomInt(-2...3)
             let value = max(50, min(110, base + wave + noise))
             return UInt8(value)
         }
     }
 
-    private func randomInt(_ range: ClosedRange<Int>, rng: inout SeededGenerator) -> Int {
-        Int.random(in: range, using: &rng)
+    private func reseedRandom() {
+        if config.deterministic {
+            rng = SeededGenerator(seed: 0x2301)
+        } else {
+            let seed = UInt64(Date().timeIntervalSinceReferenceDate * 1000) ^ UInt64.random(in: 0...UInt64.max)
+            rng = SeededGenerator(seed: seed)
+        }
+    }
+
+    private func randomUnit() -> Double {
+        if config.deterministic {
+            rngLock.lock()
+            let value = Double(rng.next()) / Double(UInt64.max)
+            rngLock.unlock()
+            return value
+        }
+        return Double.random(in: 0...1)
+    }
+
+    private func randomDouble(_ range: ClosedRange<Double>) -> Double {
+        let unit = randomUnit()
+        return range.lowerBound + (range.upperBound - range.lowerBound) * unit
+    }
+
+    private func randomInt(_ range: ClosedRange<Int>) -> Int {
+        let value = randomDouble(Double(range.lowerBound)...Double(range.upperBound))
+        return Int(value.rounded())
+    }
+
+    private func randomBool(probability: Double) -> Bool {
+        guard probability > 0 else { return false }
+        return randomUnit() < min(1, probability)
+    }
+
+    private func randomNormal(mean: Double, stdDev: Double) -> Double {
+        let u1 = max(1e-9, randomUnit())
+        let u2 = max(1e-9, randomUnit())
+        let z0 = sqrt(-2.0 * Darwin.log(u1)) * cos(2.0 * Double.pi * u2)
+        return mean + z0 * stdDev
+    }
+
+    private func clamp(_ value: Double, min lower: Double, max upper: Double) -> Double {
+        return max(lower, min(upper, value))
+    }
+
+    private func clamp(_ value: Int, min lower: Int, max upper: Int) -> Int {
+        return max(lower, min(upper, value))
     }
 
     // MARK: - CBPeripheralManagerDelegate
@@ -739,6 +1368,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
                 peripheral.respond(to: request, withResult: .attributeNotFound)
                 continue
             }
+            recordBleActivity(bytes: value.count)
             if request.characteristic.uuid == auxWriteUUID {
                 peripheral.respond(to: request, withResult: .success)
                 continue
@@ -970,6 +1600,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         components.second = second
         if let date = components.date {
             state.timeOffsetSeconds = date.timeIntervalSinceNow
+            clockDriftSeconds = 0
         }
     }
 
@@ -1310,23 +1941,53 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     // MARK: - Notifications
 
     private func enqueueNotification(_ data: Data) {
-        guard let notifyCharacteristic else {
-            return
-        }
-        lastNotification = data
-        if !peripheralManager.updateValue(data, for: notifyCharacteristic, onSubscribedCentrals: nil) {
-            pendingNotifications.append(data)
+        notifyQueue.async { [weak self] in
+            guard let self else { return }
+            guard let notifyCharacteristic = self.notifyCharacteristic else { return }
+            if self.config.bleInstability && self.randomBool(probability: self.config.bleLossRate) {
+                return
+            }
+            let latencyMs = self.config.bleInstability
+                ? self.randomInt(self.config.bleMinLatencyMs...self.config.bleMaxLatencyMs)
+                : 0
+            var delay = Double(latencyMs) / 1000.0
+            let throttle = self.config.bleInstability ? Double(self.config.bleThrottleMs) / 1000.0 : 0
+            if throttle > 0 {
+                let since = Date().timeIntervalSince(self.lastNotifyAt)
+                if since < throttle {
+                    delay += throttle - since
+                }
+            }
+            let send: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.lastNotification = data
+                if !self.peripheralManager.updateValue(data, for: notifyCharacteristic, onSubscribedCentrals: nil) {
+                    self.pendingNotifications.append(data)
+                }
+                self.lastNotifyAt = Date()
+                self.recordBleActivity(bytes: data.count)
+            }
+            if delay > 0 {
+                self.notifyQueue.asyncAfter(deadline: .now() + delay, execute: send)
+            } else {
+                send()
+            }
         }
     }
 
     private func flushPendingNotifications() {
-        guard let notifyCharacteristic else { return }
-        while !pendingNotifications.isEmpty {
-            let next = pendingNotifications[0]
-            if peripheralManager.updateValue(next, for: notifyCharacteristic, onSubscribedCentrals: nil) {
-                pendingNotifications.removeFirst()
-            } else {
-                break
+        notifyQueue.async { [weak self] in
+            guard let self else { return }
+            guard let notifyCharacteristic = self.notifyCharacteristic else { return }
+            while !self.pendingNotifications.isEmpty {
+                let next = self.pendingNotifications[0]
+                if self.peripheralManager.updateValue(next, for: notifyCharacteristic, onSubscribedCentrals: nil) {
+                    self.pendingNotifications.removeFirst()
+                    self.lastNotifyAt = Date()
+                    self.recordBleActivity(bytes: next.count)
+                } else {
+                    break
+                }
             }
         }
     }
@@ -1338,15 +1999,15 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         timer.schedule(deadline: .now() + 2, repeating: 2)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            let now = Date()
+            let elapsed = now.timeIntervalSince(self.lastSensorUpdate)
+            self.lastSensorUpdate = now
+            self.updateClockDrift(elapsed: elapsed)
+            self.updateBattery(elapsed: elapsed)
             if self.scenarioEnabled {
-                self.advanceScenario()
+                self.advanceScenario(elapsed: elapsed)
             } else if self.state.realtimeEnabled {
-                self.state.stepCount &+= UInt32(Int.random(in: 1...5))
-                self.state.currentHeartRate = UInt8(Int.random(in: 65...90))
-                self.state.currentSpo2 = UInt8(Int.random(in: 95...99))
-                let tempDelta = Int.random(in: -1...1)
-                let temp = Int(self.state.temperatureTenthC) + tempDelta
-                self.state.temperatureTenthC = UInt16(max(340, min(380, temp)))
+                self.advanceLiveMetrics(elapsed: elapsed)
             }
             guard self.state.realtimeEnabled else { return }
             let packets = self.sendVariableResponse(command: 0x09, payload: self.realtimeStepPayload())
@@ -1364,8 +2025,7 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard let type = self.activeMeasurementType else { return }
-            self.state.currentHeartRate = UInt8(Int.random(in: 65...95))
-            self.state.currentSpo2 = UInt8(Int.random(in: 94...99))
+            self.updateVitalsForMeasurement(elapsed: 1)
             let payload = self.measurementPayload(type: type)
             let packet = self.makePacket(command: 0x28, payload: payload)
             self.enqueueNotification(packet)
@@ -1388,6 +2048,210 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         }
         timer.resume()
         ppgTimer = timer
+    }
+
+    // MARK: - Simulation
+
+    private func updateClockDrift(elapsed: TimeInterval) {
+        guard config.realismEnabled, config.clockDriftPpm != 0 else { return }
+        clockDriftSeconds += elapsed * (config.clockDriftPpm / 1_000_000.0)
+    }
+
+    private func updateBattery(elapsed: TimeInterval) {
+        guard config.realismEnabled else { return }
+        let hours = max(0, elapsed) / 3600.0
+        guard hours > 0 else { return }
+        var drain = config.batteryDrainPerHour * hours
+        if state.ppgStreaming {
+            drain += config.batteryPpgDrainPerHour * hours
+        }
+        let bleLoad = min(1.0, bleTrafficScore)
+        drain += config.batteryBleDrainPerHour * hours * bleLoad
+        if drain > 0 {
+            batteryLevelExact = max(0, batteryLevelExact - drain)
+            state.batteryLevel = UInt8(clamp(Int(batteryLevelExact.rounded()), min: 0, max: 100))
+        }
+        bleTrafficScore = max(0, bleTrafficScore - hours * 0.6)
+    }
+
+    private func drainBatteryForHistoryWrites(records: Int) {
+        guard config.realismEnabled, records > 0 else { return }
+        let drain = Double(records) * config.batteryHistoryDrain
+        if drain > 0 {
+            batteryLevelExact = max(0, batteryLevelExact - drain)
+            state.batteryLevel = UInt8(clamp(Int(batteryLevelExact.rounded()), min: 0, max: 100))
+        }
+    }
+
+    private func recordBleActivity(bytes: Int) {
+        guard config.realismEnabled else { return }
+        bleTrafficScore += Double(bytes) / 120.0
+    }
+
+    private func advanceLiveMetrics(elapsed: TimeInterval) {
+        updateRealtimeMetrics(elapsed: elapsed, scenario: false, includeSteps: true)
+    }
+
+    private func updateVitalsForMeasurement(elapsed: TimeInterval) {
+        updateRealtimeMetrics(elapsed: elapsed, scenario: scenarioEnabled, includeSteps: false)
+    }
+
+    private func updateRealtimeMetrics(elapsed: TimeInterval, scenario: Bool, includeSteps: Bool) {
+        let now = deviceDate()
+        let intensity = activityIntensity(for: now, scenario: scenario)
+        motionLevel = clamp(motionLevel * 0.7 + intensity * 0.3, min: 0, max: 1)
+
+        if includeSteps {
+            let rate = stepsPerSecond(for: intensity, scenario: scenario)
+            let increment = max(0, Int((rate * elapsed).rounded()))
+            if increment > 0 {
+                state.stepCount &+= UInt32(increment)
+            }
+        }
+
+        let resting = 58.0 + randomNormal(mean: 0, stdDev: 1.5)
+        let hr = resting + intensity * (scenario ? 48.0 : 34.0) + randomNormal(mean: 0, stdDev: 2.5)
+        state.currentHeartRate = UInt8(clamp(Int(hr.rounded()), min: 45, max: 170))
+
+        let sleepBias = isLikelySleeping(now) ? -0.5 : 0.0
+        let spo2 = 97.0 - intensity * 0.7 + sleepBias + randomNormal(mean: 0, stdDev: 0.35)
+        state.currentSpo2 = UInt8(clamp(Int(spo2.rounded()), min: 90, max: 99))
+
+        let tempC = diurnalTemperature(for: now) + intensity * 0.12 + randomNormal(mean: 0, stdDev: 0.05)
+        let tempTenth = clamp(Int((tempC * 10).rounded()), min: 330, max: 385)
+        state.temperatureTenthC = UInt16(tempTenth)
+
+        if config.glucoseEnabled {
+            updateGlucose(for: now)
+        }
+        if config.moodEnabled {
+            updateMood(for: now, intensity: intensity)
+        }
+        if config.menstrualEnabled {
+            updateMenstrual(for: now)
+        }
+    }
+
+    private func activityIntensity(for date: Date, scenario: Bool) -> Double {
+        let calendar = Calendar.current
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let dayOfWeek = calendar.component(.weekday, from: date)
+        let weekendBoost = (dayOfWeek == 1 || dayOfWeek == 7) ? 0.06 : 0.0
+        let base: Double
+        switch hour {
+        case 0..<5:
+            base = 0.02
+        case 5..<7:
+            base = 0.08
+        case 7..<9:
+            base = 0.38
+        case 9..<12:
+            base = 0.18
+        case 12..<14:
+            base = 0.28
+        case 14..<17:
+            base = 0.16
+        case 17..<20:
+            base = 0.5
+        case 20..<22:
+            base = 0.2
+        default:
+            base = 0.05
+        }
+        let minuteJitter = Double(minute) / 60.0 * 0.05
+        let jitter = randomDouble(-0.05...0.05) + minuteJitter
+        let scale = scenario ? 1.0 : 0.75
+        return clamp((base + weekendBoost + jitter) * scale, min: 0, max: 1)
+    }
+
+    private func stepsPerSecond(for intensity: Double, scenario: Bool) -> Double {
+        let base = scenario ? 0.25 : 0.15
+        let factor = scenario ? 2.7 : 1.8
+        let mean = base + intensity * factor
+        let noisy = randomNormal(mean: mean, stdDev: 0.15 + intensity * 0.25)
+        return max(0, noisy)
+    }
+
+    private func diurnalTemperature(for date: Date) -> Double {
+        let calendar = Calendar.current
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let hourFraction = Double(hour) + Double(minute) / 60.0
+        let phase = (hourFraction - 17.0) / 24.0 * Double.pi * 2
+        let baseline = 36.3 + 0.25 * sin(phase)
+        return baseline
+    }
+
+    private func isLikelySleeping(_ date: Date) -> Bool {
+        let hour = Calendar.current.component(.hour, from: date)
+        return hour < 6 || hour >= 22
+    }
+
+    private func updateGlucose(for date: Date) {
+        let calendar = Calendar.current
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let time = Double(hour) + Double(minute) / 60.0
+        let meal1 = exp(-pow((time - 8.0) / 1.2, 2))
+        let meal2 = exp(-pow((time - 13.0) / 1.3, 2))
+        let meal3 = exp(-pow((time - 19.0) / 1.4, 2))
+        let mealImpact = (meal1 + meal2 + meal3) * 28.0
+        let sleepDip = isLikelySleeping(date) ? -6.0 : 0.0
+        let baseline = 92.0 + randomNormal(mean: 0, stdDev: 3.5)
+        let value = baseline + mealImpact + sleepDip + randomNormal(mean: 0, stdDev: 4.0)
+        glucoseMgdl = clamp(value, min: 70, max: 160)
+    }
+
+    private func updateMood(for date: Date, intensity: Double) {
+        guard date.timeIntervalSince(lastMoodUpdate) > 60 * 45 else { return }
+        lastMoodUpdate = date
+        let stressFactor = Double(currentHrvSample(heartRate: Double(state.currentHeartRate), motion: intensity).stress) / 30.0
+        let adjustment = (1.0 - stressFactor) * 1.2 - intensity * 0.7
+        let jitter = Double(randomInt(-1...1)) * 0.4
+        let nextMood = Int((3.0 + adjustment + jitter).rounded())
+        moodIndex = clamp(nextMood, min: 1, max: 5)
+    }
+
+    private func updateMenstrual(for date: Date) {
+        let dayOfYear = Calendar.current.ordinality(of: .day, in: .year, for: date) ?? 0
+        menstrualCycleDay = ((dayOfYear + menstrualCycleOffset) % 28) + 1
+    }
+
+    private func currentHrvSample(heartRate: Double, motion: Double) -> HrvSample {
+        let variability = max(0.01, 0.045 - motion * 0.02)
+        return generateHrvSample(heartRate: heartRate, variability: variability, motion: motion)
+    }
+
+    private func generateHrvSample(heartRate: Double, variability: Double, motion: Double) -> HrvSample {
+        let rr = rrIntervals(heartRate: heartRate, variability: variability, count: 30, motion: motion)
+        let rmssd = hrvFromRRIntervals(rr)
+        let hrvValue = UInt8(clamp(Int(rmssd.rounded()), min: 20, max: 120))
+        let stress = UInt8(clamp(Int((30.0 - rmssd / 3.0 + motion * 6.0).rounded()), min: 5, max: 30))
+        let systolic = UInt8(clamp(Int((110.0 + motion * 18.0 + randomNormal(mean: 0, stdDev: 3.0)).rounded()), min: 95, max: 140))
+        let diastolic = UInt8(clamp(Int((70.0 + motion * 12.0 + randomNormal(mean: 0, stdDev: 3.0)).rounded()), min: 60, max: 95))
+        return HrvSample(hrvValue: hrvValue, stress: stress, systolic: systolic, diastolic: diastolic)
+    }
+
+    private func rrIntervals(heartRate: Double, variability: Double, count: Int, motion: Double) -> [Double] {
+        let baseInterval = 60000.0 / max(40.0, heartRate)
+        return (0..<count).map { _ in
+            let jitter = randomNormal(mean: 0, stdDev: baseInterval * variability)
+            let artifact = motion > 0.6 && randomBool(probability: 0.05 + motion * 0.06)
+                ? randomNormal(mean: 0, stdDev: baseInterval * 0.25)
+                : 0.0
+            return max(300, baseInterval + jitter + artifact)
+        }
+    }
+
+    private func hrvFromRRIntervals(_ rr: [Double]) -> Double {
+        guard rr.count > 1 else { return 0 }
+        var sumSquares = 0.0
+        for i in 1..<rr.count {
+            let diff = rr[i] - rr[i - 1]
+            sumSquares += diff * diff
+        }
+        return sqrt(sumSquares / Double(rr.count - 1))
     }
 
     private func seedAutoSchedules() {
@@ -1429,11 +2293,9 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     }
 
     private func measurementPayload(type: UInt8) -> [UInt8] {
-        let hrv: UInt8 = 55
-        let fatigue: UInt8 = 15
-        let systolic: UInt8 = 120
-        let diastolic: UInt8 = 80
-        return [type, state.currentHeartRate, state.currentSpo2, hrv, fatigue, systolic, diastolic]
+        let sample = currentHrvSample(heartRate: Double(state.currentHeartRate), motion: motionLevel)
+        let fatigue = UInt8(clamp(Int(sample.stress) + randomInt(-3...4), min: 5, max: 40))
+        return [type, state.currentHeartRate, state.currentSpo2, sample.hrvValue, fatigue, sample.systolic, sample.diastolic]
     }
 
     private func ppgSamplePayload(sampleCount: Int) -> [UInt8] {
@@ -1444,8 +2306,26 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
         var payload: [UInt8] = [0x00, 0x00]
 
         for _ in 0..<sampleCount {
-            let noise = Double(Int.random(in: -12...12))
-            let value = baseline + amplitude * sin(state.ppgPhase) + noise
+            let normalizedPhase = (state.ppgPhase / (Double.pi * 2)).truncatingRemainder(dividingBy: 1)
+            var value: Double
+            if config.realismEnabled {
+                let systolic = exp(-pow((normalizedPhase - 0.2) / 0.05, 2))
+                let diastolic = 0.4 * exp(-pow((normalizedPhase - 0.5) / 0.12, 2))
+                let wave = systolic + diastolic
+                let motionNoise = 8.0 + motionLevel * 14.0
+                value = baseline + amplitude * wave + randomNormal(mean: 0, stdDev: motionNoise)
+                let artifactChance = config.ppgArtifactRate + motionLevel * 0.08
+                if randomBool(probability: artifactChance) {
+                    value += randomNormal(mean: 0, stdDev: 80 + motionLevel * 120)
+                }
+                let missingChance = config.ppgMissingSampleRate + motionLevel * 0.03
+                if randomBool(probability: missingChance) {
+                    value = baseline
+                }
+            } else {
+                let noise = Double(randomInt(-12...12))
+                value = baseline + amplitude * sin(state.ppgPhase) + noise
+            }
             let clamped = max(0, min(4095, Int(value.rounded())))
             let word = UInt16(clamped)
             payload.append(UInt8((word >> 8) & 0xFF))
@@ -1495,7 +2375,8 @@ final class RingSimulator: NSObject, CBPeripheralManagerDelegate {
     }
 
     private func deviceDate() -> Date {
-        Date().addingTimeInterval(state.timeOffsetSeconds)
+        let drift = config.realismEnabled ? clockDriftSeconds : 0
+        return Date().addingTimeInterval(state.timeOffsetSeconds + drift)
     }
 
     private func bcdDateBytes(_ date: Date) -> [UInt8] {
@@ -1598,6 +2479,76 @@ final class CommandLineInterface: @unchecked Sendable {
             print(helpText())
         case "status":
             print(simulator.statusText())
+        case "mode":
+            guard parts.count >= 2 else {
+                print("Usage: mode legacy|demo|qa|stress")
+                return
+            }
+            if let mode = SimulatorMode(rawValue: parts[1].lowercased()) {
+                simulator.setMode(mode)
+            } else {
+                print("Usage: mode legacy|demo|qa|stress")
+            }
+        case "sim":
+            guard parts.count >= 2 else {
+                print(simulator.configSummary())
+                return
+            }
+            switch parts[1].lowercased() {
+            case "status":
+                print(simulator.configSummary())
+            case "realism":
+                guard parts.count >= 3 else {
+                    print("Usage: sim realism on|off")
+                    return
+                }
+                simulator.setRealismEnabled(parts[2].lowercased() == "on")
+            case "ble":
+                guard parts.count >= 3 else {
+                    print("Usage: sim ble on|off | sim ble loss <0-1> | sim ble latency <minMs> <maxMs> | sim ble throttle <ms>")
+                    return
+                }
+                let sub = parts[2].lowercased()
+                if sub == "on" || sub == "off" {
+                    simulator.setBleInstability(sub == "on")
+                } else if sub == "loss", parts.count >= 4, let value = Double(parts[3]) {
+                    simulator.setBleLossRate(value)
+                } else if sub == "latency", parts.count >= 5,
+                          let minMs = Int(parts[3]),
+                          let maxMs = Int(parts[4]) {
+                    simulator.setBleLatency(minMs: minMs, maxMs: maxMs)
+                } else if sub == "throttle", parts.count >= 4, let ms = Int(parts[3]) {
+                    simulator.setBleThrottle(ms: ms)
+                } else {
+                    print("Usage: sim ble on|off | sim ble loss <0-1> | sim ble latency <minMs> <maxMs> | sim ble throttle <ms>")
+                }
+            case "drift":
+                guard parts.count >= 3, let ppm = Double(parts[2]) else {
+                    print("Usage: sim drift <ppm>")
+                    return
+                }
+                simulator.setClockDriftPpm(ppm)
+            case "glucose":
+                guard parts.count >= 3 else {
+                    print("Usage: sim glucose on|off")
+                    return
+                }
+                simulator.setGlucoseEnabled(parts[2].lowercased() == "on")
+            case "menstrual":
+                guard parts.count >= 3 else {
+                    print("Usage: sim menstrual on|off")
+                    return
+                }
+                simulator.setMenstrualEnabled(parts[2].lowercased() == "on")
+            case "mood":
+                guard parts.count >= 3 else {
+                    print("Usage: sim mood on|off")
+                    return
+                }
+                simulator.setMoodEnabled(parts[2].lowercased() == "on")
+            default:
+                print("Usage: sim status | sim realism on|off | sim ble ... | sim drift <ppm> | sim glucose on|off | sim menstrual on|off | sim mood on|off")
+            }
         case "scenario":
             guard parts.count >= 2 else {
                 print("Usage: scenario on|off|reset|status [days]")
@@ -1618,7 +2569,7 @@ final class CommandLineInterface: @unchecked Sendable {
             }
         case "sleep":
             guard parts.count >= 2 else {
-                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status")
+                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status | sleep format <legacy|android>")
                 return
             }
             switch parts[1].lowercased() {
@@ -1647,8 +2598,18 @@ final class CommandLineInterface: @unchecked Sendable {
                 simulator.resetCustomSleep()
             case "status":
                 print(simulator.customSleepSummary())
+            case "format":
+                guard parts.count >= 3 else {
+                    print("Usage: sleep format legacy|android")
+                    return
+                }
+                if let mode = SleepFrameMode(rawValue: parts[2].lowercased()) {
+                    simulator.setSleepFrameMode(mode)
+                } else {
+                    print("Usage: sleep format legacy|android")
+                }
             default:
-                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status")
+                print("Usage: sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min> | sleep reset | sleep status | sleep format <legacy|android>")
             }
         case "name":
             guard parts.count >= 2 else {
@@ -1761,6 +2722,19 @@ final class CommandLineInterface: @unchecked Sendable {
 Commands:
   help                     Show this help
   status                   Show current simulator state
+  mode legacy|demo|qa|stress
+                           Set simulator realism mode
+  sim status               Show simulator config
+  sim realism on|off       Toggle realistic sensor modeling
+  sim ble on|off            Toggle BLE instability
+  sim ble loss <0-1>       Set BLE packet loss rate
+  sim ble latency <minMs> <maxMs>
+                           Set BLE latency range
+  sim ble throttle <ms>    Throttle BLE notify cadence
+  sim drift <ppm>          Set clock drift in ppm
+  sim glucose on|off       Toggle glucose simulation
+  sim menstrual on|off     Toggle menstrual cycle simulation
+  sim mood on|off          Toggle mood simulation
   scenario on|off          Enable or disable scenario playback
   scenario reset [days]    Rebuild scenario history (default 14 days)
   scenario status          Show scenario record counts
@@ -1768,6 +2742,8 @@ Commands:
                            Override latest sleep record
   sleep reset              Rebuild scenario history (clears override)
   sleep status             Show custom sleep config
+  sleep format legacy|android
+                           Set sleep history framing (default: legacy)
   name <device-name>       Set BLE advertised name
   advertise on|off         Toggle advertising
   battery <0-100>          Set battery percentage

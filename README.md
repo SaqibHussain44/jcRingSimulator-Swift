@@ -42,6 +42,20 @@ Supported commands (realistic replies):
 
 Unknown commands are acknowledged with a zero payload.
 
+## Realism modes
+The simulator can run in multiple realism profiles without changing the protocol:
+- `demo` (default): realistic noise, diurnal patterns, BLE latency + light loss, battery drain.
+- `qa`: deterministic outputs with realistic patterns but minimal BLE instability.
+- `stress`: aggressive packet loss/latency, noisy sensors, faster battery drain.
+- `legacy`: previous "perfect" behavior (no realism features).
+
+Data modeling highlights:
+- PPG waveform uses a two-peak pulse shape with motion artifacts and missing samples.
+- HRV is derived from beat-to-beat RR intervals; stress is mapped from HRV.
+- Temperature includes a diurnal curve + skin-contact noise.
+- Sleep stages follow realistic distributions, and long sleeps can span multiple records.
+- Optional glucose, mood, and menstrual cycle signals are available via CLI status output.
+
 ## Run
 ```
 cd ring-sim-macos
@@ -55,15 +69,37 @@ System Settings -> Privacy & Security -> Bluetooth, and allow Terminal.
 ```
 help                     Show help
 status                   Show current simulator state
+mode legacy|demo|qa|stress
+                         Set simulator realism mode
+sim status               Show simulator config
+sim realism on|off       Toggle realistic sensor modeling
+sim ble on|off            Toggle BLE instability
+sim ble loss <0-1>       Set BLE packet loss rate
+sim ble latency <minMs> <maxMs>
+                         Set BLE latency range
+sim ble throttle <ms>    Throttle BLE notify cadence
+sim drift <ppm>          Set clock drift in ppm
+sim glucose on|off       Toggle glucose simulation
+sim menstrual on|off     Toggle menstrual cycle simulation
+sim mood on|off          Toggle mood simulation
+scenario on|off          Enable or disable scenario playback
+scenario reset [days]    Rebuild scenario history (default 14 days)
+scenario status          Show scenario record counts
+sleep set <unit-min> <awake-min> <rem-min> <light-min> <deep-min>
+                         Override latest sleep record
+sleep reset              Rebuild scenario history (clears override)
+sleep status             Show custom sleep config
+sleep format legacy|android
+                         Set sleep history framing (default: legacy)
 name <device-name>       Set BLE advertised name
-  advertise on|off         Toggle advertising
-  battery <0-100>          Set battery percentage
-  hr <bpm>                 Set current heart rate
-  spo2 <0-100>             Set current SpO2 percentage
-  temp <celsius>           Set temperature in Celsius
-  steps <count>            Set step count and send one realtime packet
-  realtime on|off          Enable or disable periodic realtime steps
-  send <hex-bytes>         Send a raw 15 or 16 byte packet (CRC auto for 15)
+advertise on|off         Toggle advertising
+battery <0-100>          Set battery percentage
+hr <bpm>                 Set current heart rate
+spo2 <0-100>             Set current SpO2 percentage
+temp <celsius>           Set temperature in Celsius
+steps <count>            Set step count and send one realtime packet
+realtime on|off          Enable or disable periodic realtime steps
+send <hex-bytes>         Send a raw 15 or 16 byte packet (CRC auto for 15)
 ```
 
 Example raw send (15 bytes, CRC auto):
